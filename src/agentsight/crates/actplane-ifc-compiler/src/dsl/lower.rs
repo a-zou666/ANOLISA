@@ -267,6 +267,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_boolean_expansion_before_exceeding_abi_rule_capacity() {
+        let pair = Expr::Or(
+            Box::new(Expr::Label("A".into())),
+            Box::new(Expr::Label("B".into())),
+        );
+        let expression = (0..8).fold(pair.clone(), |left, _| {
+            Expr::And(Box::new(left), Box::new(pair.clone()))
+        });
+        let policy = Policy {
+            labels: Vec::new(),
+            sources: Vec::new(),
+            rules: vec![Rule {
+                name: "expanding".into(),
+                clauses: vec![Clause {
+                    op: Op::Write,
+                    target: Target {
+                        kind: Kind::File,
+                        pattern: "/tmp/file".into(),
+                        arg: None,
+                    },
+                    when: expression,
+                    unless: None,
+                    effect: Effect::Block,
+                    source_index: 0,
+                }],
+                reason: "test".into(),
+            }],
+            xforms: Vec::new(),
+        };
+        let error = match compile(&policy) {
+            Err(error) => error,
+            Ok(_) => panic!("256 DNF terms exceed the 128-rule ABI"),
+        };
+        assert!(error.contains("128 compiled-rule limit"), "{error}");
+    }
+    #[test]
     fn contains_literal_truncation_is_char_boundary_safe() {
         // 6 CJK chars = 18 bytes, no '/', so the last-16-byte cut (start = 2)
         // landed inside the first character and panicked.
@@ -1456,18 +1492,32 @@ fn arg_eq(buf: &[u8; ARG], s: &str) -> bool {
 
 /// expr -> disjunction of (req_mask, forbid_mask)
 fn dnf(e: &Expr, ctx: &mut Ctx) -> Result<Vec<(u64, u64)>, String> {
-    Ok(match e {
+    let terms = match e {
         Expr::True => vec![(0, 0)],
         Expr::Label(l) => vec![(ctx.label_bit(l)?, 0)],
         Expr::Not(l) => vec![(0, ctx.label_bit(l)?)],
         Expr::Or(a, b) => {
             let mut v = dnf(a, ctx)?;
-            v.extend(dnf(b, ctx)?);
+            let rhs = dnf(b, ctx)?;
+            if rhs.len() > MAX_RULES.saturating_sub(v.len()) {
+                return Err(format!(
+                    "boolean expression expands beyond the {} compiled-rule limit",
+                    MAX_RULES
+                ));
+            }
+            v.extend(rhs);
             v
         }
         Expr::And(a, b) => {
             let (da, db) = (dnf(a, ctx)?, dnf(b, ctx)?);
+            if !db.is_empty() && da.len() > MAX_RULES / db.len() {
+                return Err(format!(
+                    "boolean expression expands beyond the {} compiled-rule limit",
+                    MAX_RULES
+                ));
+            }
             let mut v = Vec::new();
+            v.reserve(da.len() * db.len());
             for (ra, fa) in &da {
                 for (rb, fb) in &db {
                     v.push((ra | rb, fa | fb));
@@ -1475,7 +1525,14 @@ fn dnf(e: &Expr, ctx: &mut Ctx) -> Result<Vec<(u64, u64)>, String> {
             }
             v
         }
-    })
+    };
+    if terms.len() > MAX_RULES {
+        return Err(format!(
+            "boolean expression expands beyond the {} compiled-rule limit",
+            MAX_RULES
+        ));
+    }
+    Ok(terms)
 }
 
 /// Human-readable verb for a DSL op, used in the feedback payload.
@@ -1845,6 +1902,13 @@ pub fn compile_with_labels(
                         }
                     }
                     for (req, forbid) in dnf(&cl.when, &mut ctx)? {
+                        if rules.len() >= MAX_RULES {
+                            return Err(format!(
+                                "too many compiled rules ({} > {})",
+                                rules.len() + 1,
+                                MAX_RULES
+                            ));
+                        }
                         let rule_id = meta.len() as u32;
                         reasons.push(rule.reason.clone());
                         meta.push(RuleMeta {
