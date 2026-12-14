@@ -269,6 +269,36 @@ mod tests {
     }
 
     #[test]
+    fn chunked_sse_preserves_events_with_opaque_extensions_and_trailers() {
+        let wire = b"d;note=\"\xff\"\r\ndata: hello\n\n\r\n0\r\nX-Note: \xfe\r\n\r\n";
+        for split in 0..=wire.len() {
+            let event = ssl_event(1_000, wire);
+            let response = ParsedResponse {
+                version: 1,
+                status_code: 200,
+                reason: "OK".into(),
+                headers: HashMap::from([
+                    ("content-type".into(), "text/event-stream".into()),
+                    ("transfer-encoding".into(), "chunked".into()),
+                ]),
+                body_offset: 0,
+                body_len: wire.len(),
+                source_event: Rc::clone(&event),
+            };
+            let mut stream = SseStream::new(&response, 64 * 1024).unwrap();
+            stream.retain_raw_events();
+            stream.feed(&wire[..split], &event).unwrap();
+            assert_eq!(stream.done(), split == wire.len(), "split={split}");
+            stream.feed(&wire[split..], &event).unwrap();
+            assert!(stream.done(), "split={split}");
+            let (events, count, _) = stream.into_events();
+            assert_eq!(count, 1, "split={split}");
+            assert_eq!(events.len(), 1, "split={split}");
+            assert_eq!(events[0].data(), b"hello", "split={split}");
+        }
+    }
+
+    #[test]
     fn content_length_with_whitespace_clamps_trailing_pipelined_gzip_bytes() {
         let plain = b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]";
         let compressed = gzip_bytes(plain);

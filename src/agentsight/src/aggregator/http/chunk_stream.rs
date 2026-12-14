@@ -45,23 +45,22 @@ impl ChunkStream {
                     if self.line.last() != Some(&b'\n') {
                         continue;
                     }
-                    let line = std::str::from_utf8(&self.line)
-                        .map_err(std::io::Error::other)?
-                        .trim_end_matches(['\r', '\n']);
+                    let line = self.line.as_slice();
                     self.state = match self.state {
                         State::Size => {
-                            let size = usize::from_str_radix(
-                                line.split(';').next().unwrap_or("").trim(),
-                                16,
-                            )
-                            .map_err(std::io::Error::other)?;
+                            // Only the size is ASCII. Quoted extensions and
+                            // trailer values may contain opaque obs-text octets.
+                            let size = line.split(|byte| *byte == b';').next().unwrap_or(&[]);
+                            let size = std::str::from_utf8(size).map_err(std::io::Error::other)?;
+                            let size = usize::from_str_radix(size.trim(), 16)
+                                .map_err(std::io::Error::other)?;
                             if size == 0 {
                                 State::Trailers
                             } else {
                                 State::Data(size)
                             }
                         }
-                        _ if line.is_empty() => State::Done,
+                        _ if line.iter().all(|byte| matches!(byte, b'\r' | b'\n')) => State::Done,
                         _ => State::Trailers,
                     };
                     self.line.clear();
@@ -98,5 +97,44 @@ impl ChunkStream {
     }
     pub(super) fn retained_bytes(&self) -> usize {
         self.line.capacity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_extensions_and_trailers_survive_every_read_split() {
+        for wire in [
+            b"5;note=\"\xff\"\r\nhello\r\n0;note=\"\xfe\"\r\n\r\n".as_slice(),
+            b"5\r\nhello\r\n0\r\nX-Note: \xff\r\n\r\n".as_slice(),
+        ] {
+            for split in 0..=wire.len() {
+                let mut stream = ChunkStream::default();
+                let mut body = Vec::new();
+                for read in [&wire[..split], &wire[split..]] {
+                    stream
+                        .feed(read, |bytes| {
+                            body.extend_from_slice(bytes);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                assert_eq!(body, b"hello", "split={split}");
+                assert!(stream.done(), "split={split}");
+                assert!(stream.retained_bytes() <= 8192);
+            }
+        }
+    }
+
+    #[test]
+    fn non_ascii_chunk_size_still_fails() {
+        let error = ChunkStream::default()
+            .feed(b"\xff;note=ok\r\n", |_| {
+                panic!("invalid size must not emit data")
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
     }
 }
