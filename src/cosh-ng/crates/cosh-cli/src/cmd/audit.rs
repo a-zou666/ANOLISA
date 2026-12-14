@@ -4,6 +4,7 @@
 //! `meta.warning` admitting it was not connected to a policy engine) with a
 //! real PEP→PDP→log dispatcher. See `docs/audit-design.md` §5.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -12,7 +13,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use cosh_platform::audit::{
-    self, parse_action_string, split_compound_command, LoadedPolicy, ParseError,
+    self, LoadedPolicy, ParseError, parse_action_string, split_compound_command,
 };
 use cosh_platform::detect::Distro;
 use cosh_types::audit::{
@@ -83,7 +84,7 @@ pub struct LogArgs {
     /// "30s", "5m", "2h", "1d".
     #[arg(long)]
     since: Option<String>,
-    /// Maximum number of entries to return (most recent first when set).
+    /// Maximum number of entries to return (most recent first).
     #[arg(long)]
     limit: Option<usize>,
 }
@@ -354,7 +355,10 @@ fn run_check_evaluate(
 // ===========================================================================
 
 fn run_log(args: LogArgs, distro: &Distro, start: Instant) -> i32 {
-    let requested_limit = args.limit;
+    let limit = args
+        .limit
+        .unwrap_or(audit::query::MAX_PAGE_SIZE)
+        .min(audit::query::MAX_PAGE_SIZE);
     let mut event_args = EventArgs {
         since: args.since,
         event_types: vec!["policy.decision".to_string()],
@@ -370,7 +374,7 @@ fn run_log(args: LogArgs, distro: &Distro, start: Instant) -> i32 {
                 Ok(Outcome::Deny) => "denied".to_string(),
                 Ok(Outcome::RequireApproval) => "started".to_string(),
                 Err(error) => {
-                    return print_failure(error, build_meta("audit", distro, start, false))
+                    return print_failure(error, build_meta("audit", distro, start, false));
                 }
             });
     }
@@ -382,23 +386,43 @@ fn run_log(args: LogArgs, distro: &Distro, start: Instant) -> i32 {
         Ok(root) => root,
         Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
     };
-    let page = match audit::query::query_events(&root.path, filter, event_args.limit, None) {
-        Ok(page) => page,
-        Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
-    };
-    let mut entries = page
-        .events
-        .into_iter()
-        .map(|stored| stored.event)
-        .collect::<Vec<_>>();
-    if let Some(limit) = requested_limit {
-        entries = entries.into_iter().rev().take(limit).collect();
+    let mut cursor = None;
+    let mut recent = VecDeque::with_capacity(limit);
+    loop {
+        let page = match audit::query::query_events(
+            &root.path,
+            filter.clone(),
+            event_args.limit,
+            cursor.as_deref(),
+        ) {
+            Ok(page) => page,
+            Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
+        };
+        retain_latest(
+            &mut recent,
+            page.events.into_iter().map(|stored| stored.event),
+            limit,
+        );
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
     }
+    let entries = recent.into_iter().rev().collect::<Vec<_>>();
     let total = entries.len();
     print_success(
         LogOutput { entries, total },
         build_meta("audit", distro, start, false),
     )
+}
+
+fn retain_latest<T>(recent: &mut VecDeque<T>, incoming: impl IntoIterator<Item = T>, limit: usize) {
+    for item in incoming {
+        recent.push_back(item);
+        if recent.len() > limit {
+            recent.pop_front();
+        }
+    }
 }
 
 fn parse_outcome_filter(s: &str) -> Result<Outcome, CoshError> {
@@ -620,7 +644,7 @@ fn build_event_filter(args: &EventArgs) -> Result<audit::query::AuditEventFilter
                 ErrorCode::InvalidInput,
                 "--schema must be v1 or legacy_v0",
                 "audit",
-            ))
+            ));
         }
     };
     Ok(audit::query::AuditEventFilter {
@@ -825,11 +849,35 @@ fn meta_with_optional_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct LogArgsParser {
+        #[command(flatten)]
+        args: LogArgs,
+    }
+
+    #[test]
+    fn audit_log_limit_preserves_zero_and_accepts_excessive_bounds() {
+        assert!(LogArgsParser::try_parse_from(["cosh-cli", "--limit", "0"]).is_ok());
+        assert!(LogArgsParser::try_parse_from(["cosh-cli", "--limit", "1"]).is_ok());
+        assert!(LogArgsParser::try_parse_from(["cosh-cli", "--limit", "1000"]).is_ok());
+        assert!(LogArgsParser::try_parse_from(["cosh-cli", "--limit", "1001"]).is_ok());
+    }
+
+    #[test]
+    fn audit_log_retains_the_newest_items_across_pages() {
+        let mut recent = VecDeque::new();
+        retain_latest(&mut recent, [1, 2, 3], 3);
+        retain_latest(&mut recent, [4, 5], 3);
+
+        assert_eq!(recent.into_iter().rev().collect::<Vec<_>>(), [5, 4, 3]);
+    }
 
     #[test]
     fn audit_status_reports_default_cap_with_explicit_configuration_paths() {
         use cosh_platform::audit::config::AuditRootSource;
-        use cosh_platform::audit::config::{load_audit_settings_from, AuditConfigPaths};
+        use cosh_platform::audit::config::{AuditConfigPaths, load_audit_settings_from};
         use cosh_types::audit::AuditSettingSource;
         let directory = tempfile::tempdir().unwrap();
         let managed = directory.path().join("managed-system.toml");
