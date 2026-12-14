@@ -61,7 +61,15 @@ impl FactWriter {
 
     /// Ensure the facts directory exists.
     pub fn ensure_dir(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.facts_dir)?;
+        if let Some(ref fd) = self.root_fd {
+            crate::safe_fs::create_dir_all(
+                fd.as_fd(),
+                Path::new("facts"),
+                nix::sys::stat::Mode::from_bits_truncate(0o755),
+            )?;
+        } else {
+            std::fs::create_dir_all(&self.facts_dir)?;
+        }
         Ok(())
     }
 
@@ -71,8 +79,6 @@ impl FactWriter {
     /// If conflict detection is enabled, marks similar existing facts as superseded.
     /// Facts are organized into category subdirectories under facts/.
     pub fn write(&self, fact: &ConsolidatedFact) -> Result<()> {
-        std::fs::create_dir_all(&self.facts_dir)?;
-
         // Conflict detection: search for similar facts before writing.
         if let Some(ref store) = self.index {
             let search_text = format!(
@@ -110,16 +116,22 @@ impl FactWriter {
 
         // Write markdown file under category subdirectory.
         let category_dir = self.facts_dir.join(fact.category.to_string());
-        std::fs::create_dir_all(&category_dir)?;
         let md_path = category_dir.join(format!("{}.md", fact.id));
 
         if let Some(ref fd) = self.root_fd {
             // Sandboxed write via safe_fs (openat2 + RESOLVE_BENEATH).
+            let category_rel = Path::new("facts").join(fact.category.to_string());
+            crate::safe_fs::create_dir_all(
+                fd.as_fd(),
+                &category_rel,
+                nix::sys::stat::Mode::from_bits_truncate(0o755),
+            )?;
             let md_rel = Path::new("facts")
                 .join(fact.category.to_string())
                 .join(format!("{}.md", fact.id));
             crate::safe_fs::write(fd.as_fd(), &md_rel, fact.to_markdown().as_bytes())?;
         } else {
+            std::fs::create_dir_all(&category_dir)?;
             std::fs::write(&md_path, fact.to_markdown())?;
         }
 
@@ -217,6 +229,27 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let parsed: ConsolidatedFact = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(parsed.id, fact.id);
+    }
+
+    #[test]
+    fn rooted_writer_does_not_create_directories_through_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("facts")).unwrap();
+        let root_fd = Arc::new(crate::safe_fs::open_root(root.path()).unwrap());
+        let writer = FactWriter::new(root.path()).with_root_fd(root_fd);
+        let fact = ConsolidatedFact::new(
+            "test-sid",
+            FactCategory::WorkingContext,
+            "Test fact".into(),
+            "Test content body".into(),
+            "mem_write".into(),
+            vec!["notes/a.md".into()],
+            0.8,
+        );
+
+        assert!(writer.write(&fact).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[test]

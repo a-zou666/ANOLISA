@@ -29,6 +29,7 @@ use std::path::Path;
 
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
 use nix::sys::stat::Mode;
+use nix::unistd::mkdirat;
 
 use crate::error::{MemoryError, Result};
 
@@ -100,6 +101,62 @@ pub fn read_to_string(root: BorrowedFd<'_>, rel: &Path) -> Result<String> {
 /// without buffering the whole file.
 pub fn open_read(root: BorrowedFd<'_>, rel: &Path) -> Result<File> {
     open_in_root(root, rel, OFlag::O_RDONLY, Mode::empty())
+}
+
+/// Create every directory in rel beneath root, refusing symlinks and
+/// keeping each operation anchored to the directory descriptor opened for
+/// the preceding component. A pathname-based create_dir_all after a
+/// symlink check is vulnerable to a swap between the check and mkdir.
+pub fn create_dir_all(root: BorrowedFd<'_>, rel: &Path, mode: Mode) -> Result<()> {
+    use std::path::Component;
+
+    let mut current = root.try_clone_to_owned()?;
+    let mut saw_component = false;
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return Err(MemoryError::PathOutsideMount(rel.display().to_string()));
+        };
+        saw_component = true;
+        let child = match openat2_owned(
+            current.as_fd(),
+            Path::new(name),
+            OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC)
+                .resolve(safe_resolve()),
+        ) {
+            Ok(child) => child,
+            Err(MemoryError::NotFound(_)) => {
+                match mkdirat(Some(current.as_raw_fd()), Path::new(name), mode) {
+                    Ok(()) => {}
+                    // Another creator may have made this component. The
+                    // anchored open below still verifies it is a real dir.
+                    Err(nix::errno::Errno::EEXIST) => {}
+                    Err(error) => {
+                        return Err(MemoryError::Other(format!(
+                            "create directory {}: {error}",
+                            rel.display()
+                        )));
+                    }
+                }
+                open_in_root(
+                    current.as_fd(),
+                    Path::new(name),
+                    OFlag::O_PATH | OFlag::O_DIRECTORY,
+                    Mode::empty(),
+                )?
+                .into()
+            }
+            Err(error) => return Err(error),
+        };
+        current = child;
+    }
+    if !saw_component {
+        return Err(MemoryError::InvalidArgument(format!(
+            "empty directory path: {}",
+            rel.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Write the file's full content. Creates if missing; truncates if

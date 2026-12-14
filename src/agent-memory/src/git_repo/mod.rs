@@ -280,9 +280,11 @@ pub fn revert(root: &Path, root_fd: BorrowedFd<'_>, path: &str) -> Result<String
     let rel_path = Path::new(path);
     if let Some(parent) = rel_path.parent() {
         if !parent.as_os_str().is_empty() {
-            crate::safe_fs::assert_no_symlink_traversal(root_fd, parent)?;
-            let parent_abs = root.join(parent);
-            std::fs::create_dir_all(&parent_abs)?;
+            crate::safe_fs::create_dir_all(
+                root_fd,
+                parent,
+                nix::sys::stat::Mode::from_bits_truncate(0o755),
+            )?;
         }
     }
     match crate::safe_fs::write_create_new(root_fd, rel_path, blob.content()) {
