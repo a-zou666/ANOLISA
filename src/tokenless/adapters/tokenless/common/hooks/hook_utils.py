@@ -600,15 +600,27 @@ def consume_output_optimization(agent_id: str, session_id: str, tool_use_id: str
     return "rtk" if state == "rtk\n" else "none"
 
 
-def forward_stderr(proc: subprocess.CompletedProcess) -> None:
+def forward_stderr(proc: subprocess.CompletedProcess[str]) -> None:
     """Forward subprocess stderr on failure (non-zero exit) via warn()."""
     if proc.returncode != 0 and proc.stderr:
         warn(proc.stderr.rstrip())
 
 
+def _decode_process_output(
+    args: list[str], returncode: int, stdout: bytes, stderr: bytes
+) -> subprocess.CompletedProcess[str]:
+    """Decode protocol stdout strictly and preserve stderr diagnostics."""
+    return subprocess.CompletedProcess(
+        args,
+        returncode,
+        stdout.decode("utf-8"),
+        stderr.decode("utf-8", errors="replace"),
+    )
+
+
 def _run_in_group(
     args: list[str], input_data: str, timeout: int | float
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     # The rewrite child requires its own group. Its watchdog survives a killed
     # Hook; if our outer timeout fires first, we must end that entire group.
     with subprocess.Popen(
@@ -616,11 +628,12 @@ def _run_in_group(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=True,
     ) as child:
         try:
-            stdout, stderr = child.communicate(input_data, timeout=timeout)
+            stdout, stderr = child.communicate(
+                input_data.encode("utf-8"), timeout=timeout
+            )
         except BaseException:
             # communicate has not reaped a timed-out child, so its PID still
             # reserves the group. Never signal a group after reaping its leader.
@@ -632,23 +645,25 @@ def _run_in_group(
             # An escaped descendant may retain a pipe; reap without awaiting EOF.
             child.wait()
             raise
-        return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+        return _decode_process_output(args, child.returncode, stdout, stderr)
 
 
 def run(
     args: list[str], input_data: str, timeout: int | float = 3, *, isolated: bool = False
-) -> subprocess.CompletedProcess | None:
+) -> subprocess.CompletedProcess[str] | None:
     """Run a subprocess with input data, returning None on failure."""
     try:
         if isolated:
             proc = _run_in_group(args, input_data, timeout)
         else:
-            proc = subprocess.run(
+            raw_proc = subprocess.run(
                 args,
-                input=input_data,
+                input=input_data.encode("utf-8"),
                 capture_output=True,
-                text=True,
                 timeout=timeout,
+            )
+            proc = _decode_process_output(
+                args, raw_proc.returncode, raw_proc.stdout, raw_proc.stderr
             )
         forward_stderr(proc)
         return proc
