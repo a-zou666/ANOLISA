@@ -117,7 +117,10 @@ impl HttpWorkers {
         };
         match sender.try_send(stream) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_stream)) => Ok(()),
+            Err(TrySendError::Full(mut stream)) => {
+                let _ = write_error(&mut stream, 503, "Web worker queue is full");
+                Ok(())
+            }
             Err(TrySendError::Disconnected(_)) => {
                 Err(CliError::Web("Web worker pool stopped".to_owned()))
             }
@@ -223,17 +226,23 @@ fn read_request_with_deadline(
     let deadline = std::time::Instant::now() + duration;
     let mut bytes = Vec::new();
     let head_end = loop {
-        if bytes.len() >= MAX_HTTP_HEAD_BYTES {
+        let remaining = MAX_HTTP_HEAD_BYTES.saturating_sub(bytes.len());
+        if remaining == 0 {
             return Err("HTTP header exceeds limit".to_owned());
         }
         let mut chunk = [0_u8; 1024];
-        let count = read_before(stream, &mut chunk, deadline)?;
+        let read_len = remaining.min(chunk.len());
+        let count = read_before(stream, &mut chunk[..read_len], deadline)?;
         if count == 0 {
             return Err("HTTP request ended before headers".to_owned());
         }
         bytes.extend_from_slice(&chunk[..count]);
         if let Some(offset) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            break offset + 4;
+            let head_end = offset + 4;
+            if head_end > MAX_HTTP_HEAD_BYTES {
+                return Err("HTTP header exceeds limit".to_owned());
+            }
+            break head_end;
         }
     };
     let head = std::str::from_utf8(&bytes[..head_end]).map_err(|_| "HTTP header is not UTF-8")?;

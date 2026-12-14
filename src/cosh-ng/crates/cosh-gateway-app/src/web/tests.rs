@@ -173,6 +173,30 @@ fn drip_fed_request_cannot_extend_the_absolute_deadline() {
 }
 
 #[test]
+fn fragmented_http_header_cannot_cross_the_size_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let prefix = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Padding: ";
+    let suffix = b"\r\n\r\n";
+    let mut request = prefix.to_vec();
+    request.resize(MAX_HTTP_HEAD_BYTES + 1 - suffix.len(), b'a');
+    request.extend_from_slice(suffix);
+    let writer = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.write_all(&request[..16_000]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        stream.write_all(&request[16_000..]).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let (mut stream, _) = listener.accept().unwrap();
+    assert_eq!(
+        read_request_with_deadline(&mut stream, Duration::from_secs(2)).unwrap_err(),
+        "HTTP header exceeds limit"
+    );
+    writer.join().unwrap();
+}
+
+#[test]
 fn one_incomplete_request_does_not_block_another_client() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -202,6 +226,38 @@ fn one_incomplete_request_does_not_block_another_client() {
     assert!(response.starts_with("HTTP/1.1 200 OK"));
 
     drop(incomplete);
+}
+
+#[test]
+fn full_http_queue_returns_service_unavailable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let workers = HttpWorkers::new(
+        address,
+        b"0123456789abcdef0123456789abcdef".to_vec(),
+        PathBuf::from("/not-used"),
+    )
+    .unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..(HTTP_WORKERS + HTTP_QUEUE_CAPACITY) {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.write_all(b"G").unwrap();
+        let (server, _) = listener.accept().unwrap();
+        workers.submit(server).unwrap();
+        clients.push(client);
+    }
+
+    let mut overloaded = TcpStream::connect(address).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    workers.submit(server).unwrap();
+    overloaded
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut response = String::new();
+    overloaded.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"));
+
+    drop(clients);
 }
 
 #[test]
