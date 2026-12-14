@@ -200,6 +200,10 @@ pub(super) fn run_external_hook(
         Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
     };
 
+    // Descendants that closed the pipes can outlive a successful hook without
+    // triggering a timeout. They still belong to this invocation's lifetime.
+    kill_hook_process_group(child.id(), &safe_path);
+
     let stdout = String::from_utf8_lossy(&stdout_buf);
     if stdout.trim().is_empty() {
         return None;
