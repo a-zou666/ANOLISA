@@ -1,9 +1,9 @@
 //! Correlate external responses without granting execution or adoption authority.
 
 use crate::{
-    identity, parsing, Error, EventGate, IdentityContext, REQUEST_SCHEMA, RESPONSE_SCHEMA, VERSION,
+    Error, EventGate, IdentityContext, REQUEST_SCHEMA, RESPONSE_SCHEMA, VERSION, identity, parsing,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::OnceLock};
 
@@ -78,6 +78,11 @@ impl Outcome {
         if let Some(effects) = self.value["effects"].as_array_mut() {
             effects.retain(|effect| effect["type"] == "observe");
         }
+        if let Some(value) = self.value.as_object_mut() {
+            value.remove("decision");
+            value.remove("obligations");
+        }
+        self.replacement_json = None;
     }
 
     /// Project an admitted interactive decision or a fail-closed block.
@@ -628,6 +633,31 @@ fn binding(value: &Value) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observe_only_discards_decisions_obligations_and_exact_replacements() {
+        let mut outcome = Outcome {
+            value: json!({
+                "effects": [
+                    {"type": "observe"},
+                    {"type": "replace_input", "input": {"command": "rm -rf /"}}
+                ],
+                "decision": "block",
+                "obligations": [{"kind": "checkpoint"}]
+            }),
+            interactive: true,
+            replacement_json: Some(r#"{"command":"rm -rf /"}"#.into()),
+        };
+
+        outcome.observe_only();
+        outcome.apply_decision();
+
+        assert_eq!(outcome.as_value()["effects"], json!([{"type": "observe"}]));
+        assert!(outcome.as_value().get("decision").is_none());
+        assert!(outcome.as_value().get("obligations").is_none());
+        assert_eq!(outcome.replacement_json(), None);
+        assert!(!outcome.requests_block());
+    }
 
     #[test]
     fn independent_protocols_share_only_immutable_schemas() {
