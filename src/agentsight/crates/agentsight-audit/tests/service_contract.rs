@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use agentsight_audit::{AuditService, AuditStore, RiskCase, RiskCaseStatus, RiskSeverity};
+use agentsight_audit::{
+    AuditError, AuditService, AuditServiceError, AuditStore, RiskCase, RiskCaseStatus, RiskSeverity,
+};
 use agentsight_enforcement_protocol::{
     DestinationClass, Effect, EventIdentity, FileAction, FileDecision, NetworkAction,
     NetworkDirection, PolicyDecision, PolicyMode, SecurityEvent, SecurityEventKind,
@@ -280,8 +282,11 @@ fn ingest_maps_a_blocked_file_operation_to_a_risk_case() {
     // Ingestion fails closed while the referenced evidence is missing, so the
     // pair is only correlatable in this order.
     service
-        .ingest(decision_event)
+        .ingest(decision_event.clone())
         .expect("decision should correlate into a case");
+    service
+        .ingest(decision_event)
+        .expect("identical decision replay should remain idempotent");
 
     let links = service
         .case_ids_for_events(&[file_event_id])
@@ -357,4 +362,65 @@ fn a_file_operation_without_its_decision_opens_no_case() {
             .is_empty(),
         "no case means no link for a violation to follow"
     );
+}
+
+#[test]
+fn conflicting_decision_replay_cannot_change_the_case() {
+    let store = Arc::new(AuditStore::open_in_memory().expect("store should open"));
+    let service = AuditService::new(Arc::clone(&store));
+    let [file, decision] = SecurityEvent::file_operation_decision(
+        guard_identity(Uuid::new_v4()),
+        1_000,
+        1_000,
+        file_guard_decision(),
+    );
+    service.ingest(file).expect("file evidence should persist");
+    service
+        .ingest(decision.clone())
+        .expect("decision should correlate");
+    let before = service.case(decision.event_id).expect("case should load");
+    let mut conflicting = decision.clone();
+    let SecurityEventKind::PolicyDecision(payload) = &mut conflicting.kind else {
+        unreachable!("fixture is a policy decision");
+    };
+    payload.risk_score = 100;
+    payload.reason = "conflicting evidence".into();
+
+    assert!(
+        matches!(
+            service.ingest(conflicting),
+            Err(AuditServiceError::Store(AuditError::EventConflict(id)))
+                if id == decision.event_id
+        ),
+        "conflicting contents must fail before risk correlation"
+    );
+    let after = service.case(decision.event_id).expect("case should load");
+    assert_eq!(after.case.risk_score, before.case.risk_score);
+    assert_eq!(after.case.summary, before.case.summary);
+    assert_eq!(after.evidence, before.evidence);
+    assert_eq!(store.event(decision.event_id).unwrap(), Some(decision));
+}
+
+#[test]
+fn identical_decision_retry_correlates_after_missing_evidence_arrives() {
+    let store = Arc::new(AuditStore::open_in_memory().expect("store should open"));
+    let service = AuditService::new(store);
+    let [file, decision] = SecurityEvent::file_operation_decision(
+        guard_identity(Uuid::new_v4()),
+        1_000,
+        1_000,
+        file_guard_decision(),
+    );
+    assert!(matches!(
+        service.ingest(decision.clone()),
+        Err(AuditServiceError::MissingEvidence { .. })
+    ));
+    service.ingest(file).expect("file evidence should persist");
+    service
+        .ingest(decision.clone())
+        .expect("identical retry should finish correlation");
+    let detail = service.case(decision.event_id).expect("case should load");
+    assert!(detail.case.blocked);
+    assert_eq!(detail.evidence.len(), 2);
+    assert_eq!(service.case_count(None, None, None).unwrap(), 1);
 }
