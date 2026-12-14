@@ -109,8 +109,10 @@ A real `tune` also names what it wrote: `written` lists one entry per write
 with the parameter, `previous` (the original the ledger recorded, which
 `rollback` restores) and `applied` (the value the kernel took), the pair a
 single `fix` already reports. The key is always present; a run that wrote
-nothing answers an empty list, and a write-only tunable reports a null
-`previous` because its write cannot be recorded.
+nothing answers an empty list. If ktuner cannot read a tunable's original value,
+it skips that write; only the command triggers `vm.drop_caches` and
+`vm.compact_memory` can be written without a readable original, and their
+`previous` value is null because the write cannot be recorded for rollback.
 
 All output is JSON on stdout; errors are JSON on stderr. Exit codes: `0` success,
 `1` check found recommendations or rollback left values unrestored, `2` command error.

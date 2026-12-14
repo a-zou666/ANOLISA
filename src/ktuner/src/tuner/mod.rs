@@ -234,12 +234,15 @@ fn apply_locked(
                         effective: outcome.effective.clone(),
                     });
                 }
-                // The write landed whether or not a pristine value exists.
+                // Only command triggers can land without a pristine value;
+                // unreadable ordinary parameters are rejected before writing.
                 if let Some(recorded) = previous.as_ref() {
                     // The ledger and sysctl.d must describe live reality:
                     // record the value the kernel actually took, not the
-                    // request (#4160). A param whose original could not be
-                    // read is applied but unrecordable — see apply_recordable.
+                    // request (#4160). Only vm.drop_caches and
+                    // vm.compact_memory intentionally proceed without rollback
+                    // capture; apply_recordable rejects unreadable ordinary
+                    // parameters before their write.
                     let mut applied_rec = rec_with_effective(rec, &outcome);
                     applied_rec.current_value = recorded.clone();
                     applied_recs.push(applied_rec);
@@ -343,9 +346,10 @@ pub struct AppliedFix {
 /// without apply()'s progress output — used by `ktuner fix` so a single fix is
 /// just as reversible (and survives reboot) as `tune`. Returns the recorded
 /// original (read under the lock, so it is what a rollback restores) and the
-/// write outcome so `fix` can report both without re-reading the ledger. A
-/// param whose original cannot be read (write-only tunable) applies without a
-/// rollback record, mirroring apply_import, and reports no original.
+/// write outcome so `fix` can report both without re-reading the ledger. The
+/// explicit command triggers `vm.drop_caches` and `vm.compact_memory` proceed
+/// without rollback capture and report no original; an unreadable ordinary
+/// parameter is rejected before its write.
 pub fn apply_one(rec: &Recommendation) -> Result<AppliedFix> {
     let guard = lock_ledger_at(ROLLBACK_PATH)?;
     // The ledger's own record of this kernel path, when there is one: a later
@@ -526,19 +530,34 @@ fn read_previous(param: &str) -> Result<String> {
     Ok(active_value_for_path(&path, &value))
 }
 
-// Write-only tunables (mode 0200, e.g. vm.drop_caches / vm.compact_memory)
-// deny the read but accept the write — write_and_verify documents that arm
-// and records the request as the effective value. A failed read therefore
-// means "no pristine value to restore", not "do not apply": failing here put
-// the read before the write and made every such param dead on arrival, while
-// apply_import kept an escape. Mirror apply_import instead: apply, report the
-// effective value, and keep the param out of the rollback ledger and
-// persistence — a previous that was never read must never be invented, or
-// rollback would write it back over the kernel.
+// Command sysctls such as vm.drop_caches and vm.compact_memory have no
+// restorable state, even if a kernel permits reading their trigger file. They
+// are excluded from rollback capture explicitly; an unexpected read failure
+// for any ordinary parameter must stop its write so the change cannot land
+// without a rollback record.
 fn apply_recordable(rec: &Recommendation) -> Result<(Option<String>, WriteOutcome)> {
-    let previous = read_previous(&rec.param).ok();
+    let previous = capture_previous_for_apply(&rec.param, || read_previous(&rec.param))?;
     let outcome = write_and_verify(&rec.param, &rec.recommended_value)?;
     Ok((previous, outcome))
+}
+
+/// These sysctls are command triggers: the kernel accepts writes but does not
+/// expose a value that can be restored, even when a particular kernel build
+/// happens to allow reading the trigger file.
+fn is_write_only_command_param(param: &str) -> bool {
+    let canonical = param.replace('/', ".");
+    matches!(canonical.as_str(), "vm.drop_caches" | "vm.compact_memory")
+}
+
+fn capture_previous_for_apply(
+    param: &str,
+    read_original: impl FnOnce() -> Result<String>,
+) -> Result<Option<String>> {
+    if is_write_only_command_param(param) {
+        Ok(None)
+    } else {
+        read_original().map(Some)
+    }
 }
 
 /// The twin knob the kernel disables as a side effect of writing `param`.
@@ -1172,7 +1191,7 @@ fn load_rollback_from(path: &str) -> Result<RollbackData> {
         }
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("read rollback ledger {path}; {}", ledger_remedy(path)))
+                .with_context(|| format!("read rollback ledger {path}; {}", ledger_remedy(path)));
         }
     };
     // Only an absent ledger is empty: hiding errors would discard originals
@@ -3532,6 +3551,27 @@ pub fn auto_rollback_on_degradation(result: &VerifyResult) -> Result<Option<Roll
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_only_commands_are_never_rollback_capture_candidates() {
+        for param in ["vm.drop_caches", "vm/drop_caches", "vm.compact_memory"] {
+            assert!(is_write_only_command_param(param), "{param}");
+            assert_eq!(
+                capture_previous_for_apply(param, || anyhow::bail!("must not read"))
+                    .expect("command triggers are unrecordable"),
+                None
+            );
+        }
+        assert!(!is_write_only_command_param("vm.swappiness"));
+    }
+
+    #[test]
+    fn ordinary_parameter_read_failures_stop_before_the_write() {
+        let result = capture_previous_for_apply("vm.swappiness", || {
+            Err(anyhow::anyhow!("original value is unreadable"))
+        });
+        assert!(result.is_err());
+    }
+
     #[test]
     fn path_reading_preserves_proc_scalar_brackets() {
         for param in ["kernel.hostname", "kernel/domainname"] {

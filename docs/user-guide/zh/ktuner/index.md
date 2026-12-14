@@ -102,7 +102,9 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 真实 `tune` 也会点名它写了什么：`written` 每次写入一条，给出参数、`previous`
 （账本记录的原值，`rollback` 恢复的就是它）与 `applied`（内核实际生效的值）——
 正是单参数 `fix` 已经报告的那一对。该键恒出现；没有写入任何参数时返回空列表，
-原值读不到的只写参数报告 `previous: null`，因为这次写入无法记账。
+原值无法读取时，ktuner 会跳过该参数的写入。只有命令触发参数
+`vm.drop_caches` 和 `vm.compact_memory` 可以在原值无法读取时继续写入；
+它们的 `previous` 为 null，因为这类写入无法记入回滚账本。
 
 所有输出为 stdout 上的 JSON，错误为 stderr 上的 JSON。退出码：`0` 成功、
 `1` check 发现可改进项或 rollback 仍有值未恢复、`2` 命令错误。
