@@ -185,7 +185,10 @@ fn trim_to_token_budget(entries: &mut Vec<ContextEntry>, budget: usize) {
             + 60;
         total_chars += entry_chars;
         if total_chars > chars_budget {
-            keep = entries.len() - i;
+            // `i` is the first entry that crossed the budget while walking
+            // backward. Keep only the newer entries after it; retaining the
+            // overflowing entry defeats the configured context limit.
+            keep = entries.len() - i - 1;
             break;
         }
     }
@@ -377,6 +380,49 @@ mod tests {
         assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].block.id, "15");
         assert_eq!(entries[4].block.id, "19");
+    }
+
+    #[test]
+    fn token_budget_keeps_only_the_recent_entries_that_fit() {
+        let blocks = vec![
+            make_block("a", 0, 1000, None),
+            make_block("b", 0, 2000, None),
+            make_block("c", 0, 3000, None),
+        ];
+        // Each entry costs 5 command bytes + 5 cwd bytes + 60 overhead bytes.
+        for (token_budget, expected_ids) in [
+            (0, vec![]),
+            (17, vec![]),
+            (18, vec!["c"]),
+            (35, vec!["b", "c"]),
+            (53, vec!["a", "b", "c"]),
+        ] {
+            let config = ContextWindowConfig {
+                token_budget,
+                preview_enabled: false,
+                ..Default::default()
+            };
+
+            let entries = build_context_window(&blocks, 4000, &config);
+            let ids = entries
+                .iter()
+                .map(|entry| entry.block.id.as_str())
+                .collect::<Vec<_>>();
+
+            assert_eq!(ids, expected_ids, "token budget: {token_budget}");
+        }
+    }
+
+    #[test]
+    fn token_budget_excludes_an_oversized_newest_preview() {
+        let dir = temp_context_dir("oversized-preview");
+        let output = dir.path().join("output.txt");
+        fs::write(&output, "x".repeat(1024 * 1024)).unwrap();
+        let block = make_block("large", 1, 1000, Some(output.to_str().unwrap()));
+
+        let entries = build_context_window(&[block], 2000, &ContextWindowConfig::default());
+
+        assert!(entries.is_empty());
     }
 
     #[test]
