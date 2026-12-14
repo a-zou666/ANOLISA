@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 
 use crate::{
-    hermes, hermes_convert, scan_once, CollectorConfig, TrajectoryMaintenancePolicy,
-    TrajectoryStore,
+    CollectorConfig, TrajectoryMaintenancePolicy, TrajectoryStore, hermes, hermes_convert,
+    scan_once,
 };
 
 const SESSION_ID: &str = "agent-run-session-0001";
@@ -21,10 +21,14 @@ fn stored_id(path: &Path, original_id: &str) -> String {
 }
 
 fn tmp_dir(tag: &str) -> PathBuf {
+    let test_name = std::thread::current()
+        .name()
+        .unwrap_or("test")
+        .replace(':', "-");
     let dir = std::env::temp_dir().join(format!(
         "agentsight-hermes-{tag}-{}-{}",
         std::process::id(),
-        std::thread::current().name().unwrap_or("test")
+        test_name
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -446,18 +450,24 @@ fn session_state_query_does_not_read_atif_and_checks_source_identity() {
         .get_source_session_state(&id, "hermes", &path)
         .unwrap();
     assert!(state.is_some());
-    assert!(store
-        .get_source_session_state(&id, "claude-code", &path)
-        .unwrap()
-        .is_none());
-    assert!(store
-        .get_source_session_state(&id, "hermes", "other.db")
-        .unwrap()
-        .is_none());
-    assert!(store
-        .get_source_session_state("missing", "hermes", &path)
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get_source_session_state(&id, "claude-code", &path)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_source_session_state(&id, "hermes", "other.db")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_source_session_state("missing", "hermes", &path)
+            .unwrap()
+            .is_none()
+    );
     // 详情列无法解码时状态查询仍成功，证明查询没有投影正文列。
     Connection::open(&output)
         .unwrap()
@@ -751,10 +761,12 @@ fn evicted_states_are_independent_for_sessions_in_one_database() {
         .to_string_lossy()
         .to_string();
     for id in [SESSION_ID, "second-session"] {
-        assert!(store
-            .get_source_session_state(&stored_id(&base, id), "hermes", &path)
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get_source_session_state(&stored_id(&base, id), "hermes", &path)
+                .unwrap()
+                .is_some()
+        );
     }
     writer.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('second-session', 'user', 'new', 1781517620.0)", []).unwrap();
     assert_eq!(
@@ -881,10 +893,12 @@ fn source_state_write_failure_rolls_back_payload() {
         .unwrap()
         .to_string_lossy()
         .to_string();
-    assert!(store
-        .get_source_session_state(&id, "hermes", &path)
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get_source_session_state(&id, "hermes", &path)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1154,9 +1168,11 @@ fn nullable_session_fields_with_null_values_are_ingested_with_defaults() {
     assert_eq!(record.total_completion_tokens, None);
     let doc: serde_json::Value = serde_json::from_str(&record.atif_json).unwrap();
     assert!(doc["final_metrics"].get("total_prompt_tokens").is_none());
-    assert!(doc["final_metrics"]
-        .get("total_completion_tokens")
-        .is_none());
+    assert!(
+        doc["final_metrics"]
+            .get("total_completion_tokens")
+            .is_none()
+    );
     assert!(doc["final_metrics"].get("total_cached_tokens").is_none());
     assert!(doc["final_metrics"].get("extra").is_none());
 
@@ -1170,10 +1186,12 @@ fn nullable_session_fields_with_null_values_are_ingested_with_defaults() {
     assert_eq!(relaxed_record.total_prompt_tokens, None);
     let relaxed_doc: serde_json::Value = serde_json::from_str(&relaxed_record.atif_json).unwrap();
     assert_eq!(relaxed_doc["extra"]["hermes_source"], "hermes");
-    assert!(store
-        .get(&stored_id(&relaxed_dir, "bad-blob-source"))
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get(&stored_id(&relaxed_dir, "bad-blob-source"))
+            .unwrap()
+            .is_none()
+    );
 
     drop(store);
     drop(writer);
@@ -1260,14 +1278,18 @@ fn null_message_timestamps_do_not_fail_or_falsely_expire_active_sessions() {
     assert!(recent.start_time.is_none());
     assert!(recent.end_time.is_none());
 
-    assert!(store
-        .get(&stored_id(&base, "all-null-expired"))
-        .unwrap()
-        .is_none());
-    assert!(store
-        .get(&stored_id(&base, "bad-blob-role"))
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get(&stored_id(&base, "all-null-expired"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get(&stored_id(&base, "bad-blob-role"))
+            .unwrap()
+            .is_none()
+    );
 
     drop(store);
     drop(writer);

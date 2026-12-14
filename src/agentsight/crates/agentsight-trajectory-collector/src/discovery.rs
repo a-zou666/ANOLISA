@@ -444,9 +444,13 @@ fn deduplicate_roots(roots: Vec<ScanRoot>) -> Vec<ScanRoot> {
         .collect()
 }
 
+fn normalized_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
 /// Infer the source and layout for a user-provided scan directory.
 fn root_from_path(dir: &Path) -> ScanRoot {
-    let path = dir.to_string_lossy().to_lowercase();
+    let path = normalized_path(dir);
     let matched = SESSION_ROOTS
         .iter()
         .find(|root| path.contains(root.rel_dir));
@@ -496,7 +500,7 @@ fn root_from_path(dir: &Path) -> ScanRoot {
 
 /// Derive the source label from a session root path.
 fn source_from_path(dir: &Path) -> String {
-    let path = dir.to_string_lossy().to_lowercase();
+    let path = normalized_path(dir);
     if path.contains(crate::cline::STORAGE_DIR) {
         "cline".to_string()
     } else if path.contains(".qoderwork") {
@@ -1020,6 +1024,17 @@ mod tests {
     }
 
     #[test]
+    fn windows_separators_match_known_session_roots() {
+        let gemini = root_from_path(Path::new(r"C:\Users\alice\.gemini\tmp"));
+        assert_eq!(gemini.source, "gemini-cli");
+        assert!(matches!(gemini.layout, Layout::Chats));
+
+        let claude = root_from_path(Path::new(r"C:\Users\alice\.claude\projects"));
+        assert_eq!(claude.source, "claude-code");
+        assert!(matches!(claude.layout, Layout::PerProject));
+    }
+
+    #[test]
     fn test_is_valid_session_id() {
         assert!(is_valid_session_id(UUID_A));
         assert!(!is_valid_session_id("agent-123"));
@@ -1066,9 +1081,11 @@ mod tests {
         assert_eq!(main.project, "data-myapp");
         assert_eq!(main.source, "qoder");
 
-        assert!(sessions
-            .iter()
-            .any(|s| s.is_subagent && s.session_id == format!("{UUID_A}:subagent:{UUID_B}")));
+        assert!(
+            sessions
+                .iter()
+                .any(|s| s.is_subagent && s.session_id == format!("{UUID_A}:subagent:{UUID_B}"))
+        );
         assert!(sessions.iter().any(|s| s.is_subagent
             && s.session_id == format!("{UUID_A}:subagent:aExplore-b4b7e9141b9524f6")));
 
@@ -1088,9 +1105,12 @@ mod tests {
 
         let sessions = discover_sessions(Some(std::slice::from_ref(&projects)));
         assert_eq!(sessions.len(), 2, "transcript + root layout: {sessions:?}");
-        assert!(sessions
-            .iter()
-            .any(|s| s.session_id == UUID_A && s.path.to_string_lossy().contains("/transcript/")));
+        assert!(sessions.iter().any(|s| {
+            s.session_id == UUID_A
+                && s.path
+                    .components()
+                    .any(|component| component.as_os_str() == "transcript")
+        }));
         assert!(sessions.iter().any(|s| s.session_id == UUID_B));
 
         let _ = std::fs::remove_dir_all(&projects);
@@ -1196,12 +1216,16 @@ mod tests {
             2,
             "only real main + subagent files should be discovered: {per_project_sessions:?}"
         );
-        assert!(per_project_sessions
-            .iter()
-            .any(|s| !s.is_subagent && s.session_id == UUID_A));
-        assert!(per_project_sessions
-            .iter()
-            .any(|s| s.is_subagent && s.session_id == format!("{UUID_A}:subagent:{UUID_B}")));
+        assert!(
+            per_project_sessions
+                .iter()
+                .any(|s| !s.is_subagent && s.session_id == UUID_A)
+        );
+        assert!(
+            per_project_sessions
+                .iter()
+                .any(|s| s.is_subagent && s.session_id == format!("{UUID_A}:subagent:{UUID_B}"))
+        );
         let _ = std::fs::remove_dir_all(&projects);
 
         // Gemini Chats: directories named *.jsonl/ and *.json/ under chats/<parent>/ must be skipped.
@@ -1225,12 +1249,16 @@ mod tests {
             "only real chats + subagent files should be discovered: {gemini_sessions:?}"
         );
         assert!(gemini_sessions.iter().all(|s| s.path.is_file()));
-        assert!(gemini_sessions
-            .iter()
-            .any(|s| s.is_subagent && s.session_id == format!("{parent}:subagent:sub-real")));
-        assert!(gemini_sessions
-            .iter()
-            .any(|s| s.is_subagent && s.session_id == format!("{parent}:subagent:sub-legacy")));
+        assert!(
+            gemini_sessions
+                .iter()
+                .any(|s| s.is_subagent && s.session_id == format!("{parent}:subagent:sub-real"))
+        );
+        assert!(
+            gemini_sessions
+                .iter()
+                .any(|s| s.is_subagent && s.session_id == format!("{parent}:subagent:sub-legacy"))
+        );
         let _ = std::fs::remove_dir_all(&gemini_base);
 
         // Flat: directory with .jsonl suffix is traversed, never emitted as a session.
@@ -1277,12 +1305,16 @@ mod tests {
             2,
             "per-project symlinked files kept, symlinked dirs skipped: {per_project_sessions:?}"
         );
-        assert!(per_project_sessions
-            .iter()
-            .any(|s| !s.is_subagent && s.session_id == UUID_A));
-        assert!(per_project_sessions
-            .iter()
-            .any(|s| s.is_subagent && s.session_id == format!("{UUID_A}:subagent:linkfile")));
+        assert!(
+            per_project_sessions
+                .iter()
+                .any(|s| !s.is_subagent && s.session_id == UUID_A)
+        );
+        assert!(
+            per_project_sessions
+                .iter()
+                .any(|s| s.is_subagent && s.session_id == format!("{UUID_A}:subagent:linkfile"))
+        );
 
         // Gemini Chats: symlink to file kept, symlink to dir skipped (chats + subagent).
         let gemini_root = base.join(".gemini").join("tmp");
@@ -1301,12 +1333,16 @@ mod tests {
             2,
             "gemini symlinked files kept, symlinked dirs skipped: {gemini_sessions:?}"
         );
-        assert!(gemini_sessions
-            .iter()
-            .any(|s| !s.is_subagent && s.session_id == "link-main"));
-        assert!(gemini_sessions
-            .iter()
-            .any(|s| s.is_subagent && s.session_id == format!("{parent}:subagent:link-sub")));
+        assert!(
+            gemini_sessions
+                .iter()
+                .any(|s| !s.is_subagent && s.session_id == "link-main")
+        );
+        assert!(
+            gemini_sessions
+                .iter()
+                .any(|s| s.is_subagent && s.session_id == format!("{parent}:subagent:link-sub"))
+        );
 
         // Flat: symlink to file kept, symlink to dir skipped.
         let flat_root = base.join(".codex").join("sessions");
@@ -1421,9 +1457,11 @@ mod tests {
 
         let sessions = discover_sessions(Some(std::slice::from_ref(&workspace)));
         assert_eq!(sessions.len(), 2, "nested Claude workspaces: {sessions:?}");
-        assert!(sessions
-            .iter()
-            .all(|session| session.source == "claude-code"));
+        assert!(
+            sessions
+                .iter()
+                .all(|session| session.source == "claude-code")
+        );
         assert!(sessions.iter().any(|session| session.project == "tenant-a"));
         assert!(sessions.iter().any(|session| session.project == "tenant-b"));
 
@@ -1442,12 +1480,16 @@ mod tests {
         std::fs::write(project.join(format!("{UUID_B}.jsonl")), "{}\n").unwrap();
         let sessions = discover_sessions(Some(&[workspace.clone(), claude]));
         assert_eq!(sessions.len(), 2);
-        assert!(sessions
-            .iter()
-            .any(|s| s.session_id == UUID_A && s.source == "qoder"));
-        assert!(sessions
-            .iter()
-            .any(|s| s.session_id == UUID_B && s.source == "claude-code"));
+        assert!(
+            sessions
+                .iter()
+                .any(|s| s.session_id == UUID_A && s.source == "qoder")
+        );
+        assert!(
+            sessions
+                .iter()
+                .any(|s| s.session_id == UUID_B && s.source == "claude-code")
+        );
     }
 
     #[test]
@@ -1619,7 +1661,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn discovery_skips_symlinked_project_dirs_and_owned_home_session_symlinks() {
-        use std::os::unix::fs::{symlink, MetadataExt};
+        use std::os::unix::fs::{MetadataExt, symlink};
 
         let base = tmp_projects_dir("discovery-symlinks");
         let my_uid = std::fs::symlink_metadata(&base).unwrap().uid();
@@ -1638,28 +1680,32 @@ mod tests {
         symlink(&external, claude_root.join("-srv-linked")).unwrap();
         symlink(&ext_jsonl, real_proj.join(format!("{UUID_A}.jsonl"))).unwrap();
         symlink(&external, real_proj.join(UUID_B).join("subagents")).unwrap();
-        assert!(discover_in_root(&ScanRoot {
-            dir: claude_root,
-            source: "claude-code".to_string(),
-            layout: Layout::PerProject,
-            scan_subdirs: &[],
-            expected_uid: Some(my_uid),
-        })
-        .is_empty());
+        assert!(
+            discover_in_root(&ScanRoot {
+                dir: claude_root,
+                source: "claude-code".to_string(),
+                layout: Layout::PerProject,
+                scan_subdirs: &[],
+                expected_uid: Some(my_uid),
+            })
+            .is_empty()
+        );
 
         // 2. Flat layout (.codex/sessions): symlinked subdir and symlinked .jsonl skipped.
         let codex_root = base.join("home/.codex/sessions");
         std::fs::create_dir_all(&codex_root).unwrap();
         symlink(&external, codex_root.join("linked-dir")).unwrap();
         symlink(&ext_jsonl, codex_root.join("linked.jsonl")).unwrap();
-        assert!(discover_in_root(&ScanRoot {
-            dir: codex_root,
-            source: "codex".to_string(),
-            layout: Layout::Flat,
-            scan_subdirs: &[],
-            expected_uid: Some(my_uid),
-        })
-        .is_empty());
+        assert!(
+            discover_in_root(&ScanRoot {
+                dir: codex_root,
+                source: "codex".to_string(),
+                layout: Layout::Flat,
+                scan_subdirs: &[],
+                expected_uid: Some(my_uid),
+            })
+            .is_empty()
+        );
 
         // 3. Chats layout (.gemini/tmp): symlinked project dir, symlinked chats dir, symlinked chat file skipped.
         let gemini_root = base.join("home/.gemini/tmp");
@@ -1671,14 +1717,16 @@ mod tests {
         let linked_chats_proj = gemini_root.join("linked-chats-proj");
         std::fs::create_dir_all(&linked_chats_proj).unwrap();
         symlink(&external, linked_chats_proj.join("chats")).unwrap();
-        assert!(discover_in_root(&ScanRoot {
-            dir: gemini_root,
-            source: "gemini-cli".to_string(),
-            layout: Layout::Chats,
-            scan_subdirs: &[],
-            expected_uid: Some(my_uid),
-        })
-        .is_empty());
+        assert!(
+            discover_in_root(&ScanRoot {
+                dir: gemini_root,
+                source: "gemini-cli".to_string(),
+                layout: Layout::Chats,
+                scan_subdirs: &[],
+                expected_uid: Some(my_uid),
+            })
+            .is_empty()
+        );
 
         // 4. Cline tasks layout: symlinked task dir, symlinked api_conversation_history.json, symlinked state/taskHistory.json.
         let cline_storage =
@@ -1692,14 +1740,16 @@ mod tests {
         )
         .unwrap();
         symlink(&external, cline_tasks.join("task-linked")).unwrap();
-        assert!(discover_in_root(&ScanRoot {
-            dir: cline_tasks.clone(),
-            source: "cline".to_string(),
-            layout: Layout::ClineTasks,
-            scan_subdirs: &[],
-            expected_uid: Some(my_uid),
-        })
-        .is_empty());
+        assert!(
+            discover_in_root(&ScanRoot {
+                dir: cline_tasks.clone(),
+                source: "cline".to_string(),
+                layout: Layout::ClineTasks,
+                scan_subdirs: &[],
+                expected_uid: Some(my_uid),
+            })
+            .is_empty()
+        );
 
         let ext_history = base.join("ext-history.json");
         std::fs::write(
@@ -1718,7 +1768,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolve_owned_rel_dir_rejects_symlink_and_wrong_owner() {
-        use std::os::unix::fs::{symlink, MetadataExt};
+        use std::os::unix::fs::{MetadataExt, symlink};
 
         let base = tmp_projects_dir("owned-rel-dir");
         let home = base.join("home");

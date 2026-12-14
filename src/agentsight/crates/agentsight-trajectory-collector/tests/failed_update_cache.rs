@@ -6,7 +6,7 @@ use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agentsight_trajectory_collector::{
-    scan_once, CollectorConfig, TrajectoryMaintenancePolicy, TrajectoryStore,
+    CollectorConfig, TrajectoryMaintenancePolicy, TrajectoryStore, scan_once,
 };
 use serde_json::json;
 
@@ -55,12 +55,15 @@ impl Fixture {
             "agentsight-failed-update-{}-{nonce}",
             std::process::id()
         ));
-        std::fs::create_dir_all(root.join(".codex/sessions")).unwrap();
+        std::fs::create_dir_all(root.join(".codex").join("sessions")).unwrap();
         Self(root)
     }
 
     fn file(&self) -> PathBuf {
-        self.0.join(".codex/sessions/rollout-cache-fixture.jsonl")
+        self.0
+            .join(".codex")
+            .join("sessions")
+            .join("rollout-cache-fixture.jsonl")
     }
 
     fn db(&self) -> PathBuf {
@@ -70,7 +73,7 @@ impl Fixture {
     fn config(&self) -> CollectorConfig {
         CollectorConfig {
             scan_interval_secs: 1,
-            scan_dirs: Some(vec![self.0.join(".codex/sessions")]),
+            scan_dirs: Some(vec![self.0.join(".codex").join("sessions")]),
             maintenance: TrajectoryMaintenancePolicy::default(),
         }
     }

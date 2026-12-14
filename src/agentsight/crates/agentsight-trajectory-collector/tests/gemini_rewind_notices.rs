@@ -1,9 +1,9 @@
 use std::{fs, io::Write, path::PathBuf};
 
 use agentsight_trajectory_collector::{
-    scan_once, CollectorConfig, TrajectoryMaintenancePolicy, TrajectoryStore,
+    CollectorConfig, TrajectoryMaintenancePolicy, TrajectoryStore, scan_once,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const ID: &str = "session-2026-10-27T09-00-ab12cd34";
 
@@ -23,8 +23,8 @@ impl Chat {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&root).unwrap();
-        let scan = root.join(".gemini/tmp");
-        let chats = scan.join("project/chats");
+        let scan = root.join(".gemini").join("tmp");
+        let chats = scan.join("project").join("chats");
         fs::create_dir_all(&chats).unwrap();
         let file = chats.join(format!("{ID}.jsonl"));
         let store = TrajectoryStore::new_with_path(&root.join("trajectories.db")).unwrap();
