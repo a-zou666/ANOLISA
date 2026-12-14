@@ -17,6 +17,33 @@ impl Drop for ChildGuard {
 }
 
 #[test]
+fn non_utf8_executable_names_preserve_live_process_associations() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let program = directory
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"worker\xff) ("));
+    symlink("/bin/sleep", &program).unwrap();
+    let mut child = ChildGuard(Command::new(program).arg("20").spawn().unwrap());
+    let stat = fs::read(format!("/proc/{}/stat", child.0.id())).unwrap();
+    assert!(std::str::from_utf8(&stat).is_err());
+
+    let owner = Process::read(std::process::id()).unwrap();
+    let fallback = Process::read(child.0.id()).unwrap();
+    let watched = fallback.clone().watch().unwrap();
+    fallback.check().unwrap();
+    watched.check().unwrap();
+    owner.caller(&watched).unwrap();
+    owner.corroborate_peer(&watched).unwrap();
+
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    assert!(fallback.check().is_err());
+    assert!(watched.check().is_err());
+}
+
+#[test]
 fn registration_caller_rejects_a_reused_peer_identity() {
     let owner = Process::read(std::process::id()).unwrap();
     let mut peer = owner.clone();

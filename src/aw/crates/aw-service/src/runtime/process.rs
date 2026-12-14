@@ -1,11 +1,12 @@
 //! Same-user process identity survives neither PID reuse nor namespace changes.
 
-use crate::{rejected, Result};
-use serde_json::{json, Value};
+use crate::{Result, rejected};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::MetadataExt, sync::Arc};
 
 mod files;
+mod stat;
 
 /// Same-user process identity pinned to PID, start time and PID namespace.
 #[derive(Clone)]
@@ -24,12 +25,9 @@ impl Process {
             return Err(rejected("process_identity"));
         }
         let directory = format!("/proc/{pid}");
-        let stat = fs::read_to_string(format!("{directory}/stat"))?;
-        let fields = stat
-            .rsplit_once(") ")
+        let stat = fs::read(format!("{directory}/stat"))?;
+        let fields = stat::fields(&stat)
             .ok_or_else(|| rejected("process_identity"))?
-            .1
-            .split_whitespace()
             .collect::<Vec<_>>();
         if matches!(fields.first(), Some(&"Z" | &"X")) {
             return Err(rejected("process_exited"));
@@ -100,10 +98,9 @@ impl Process {
             return Err(rejected("registration_peer_mismatch"));
         }
         if peer.pid != self.pid {
-            let stat = fs::read_to_string(format!("/proc/{}/stat", peer.pid))?;
-            let parent = stat
-                .rsplit_once(") ")
-                .and_then(|(_, fields)| fields.split_whitespace().nth(1))
+            let stat = fs::read(format!("/proc/{}/stat", peer.pid))?;
+            let parent = stat::fields(&stat)
+                .and_then(|mut fields| fields.nth(1))
                 .and_then(|value| value.parse::<u32>().ok());
             if parent != Some(self.pid) {
                 return Err(rejected("registration_peer_mismatch"));
@@ -153,10 +150,9 @@ impl Process {
             if pid == self.pid {
                 return Ok(());
             }
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-            pid = stat
-                .rsplit_once(") ")
-                .and_then(|(_, fields)| fields.split_whitespace().nth(1))
+            let stat = fs::read(format!("/proc/{pid}/stat"))?;
+            pid = stat::fields(&stat)
+                .and_then(|mut fields| fields.nth(1))
                 .and_then(|parent| parent.parse().ok())
                 .filter(|parent| *parent > 0 && *parent != pid)
                 .ok_or_else(|| rejected("bridge_process_mismatch"))?;
