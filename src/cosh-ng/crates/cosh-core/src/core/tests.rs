@@ -8,6 +8,14 @@ use std::sync::{
 };
 use tokio::io::BufReader;
 
+#[test]
+fn safe_text_prefix_len_handles_non_ascii_text_before_partial_marker() {
+    assert_eq!(
+        super::safe_text_prefix_len("éCOSH_QUEST", "COSH_QUESTION:"),
+        2
+    );
+}
+
 #[path = "tests/skill_approval.rs"]
 mod skill_approval;
 
@@ -4691,7 +4699,8 @@ async fn cosh_question_text_with_unsupported_schema_fails_visibly() {
         ),
     ] {
         let provider = MockProvider::new(vec![vec![
-            GenerateEvent::TextDelta(format!("COSH_QUESTION:{payload}")),
+            GenerateEvent::TextDelta("COSH_QUE".to_string()),
+            GenerateEvent::TextDelta(format!("STION:{payload}")),
             GenerateEvent::MessageEnd,
         ]]);
 
@@ -4731,6 +4740,10 @@ async fn cosh_question_text_with_unsupported_schema_fails_visibly() {
         assert!(
             !output_str.contains(r#""type":"assistant""#),
             "case {label}: suppressed text must not surface as an answer: {output_str}"
+        );
+        assert!(
+            !output_str.contains("COSH_QUE"),
+            "case {label}: a split marker prefix must not leak into the stream: {output_str}"
         );
     }
 }

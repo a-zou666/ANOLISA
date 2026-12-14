@@ -80,6 +80,17 @@ pub(crate) enum AgentTurnOutcome {
     MaxTurns { limit: u32 },
 }
 
+/// Number of leading bytes that can be streamed without exposing a partial
+/// in-band question marker. The withheld suffix is at most marker length - 1.
+fn safe_text_prefix_len(text: &str, marker: &str) -> usize {
+    marker
+        .char_indices()
+        .skip(1)
+        .map(|(suffix_start, _)| &marker[suffix_start..])
+        .find(|suffix| text.ends_with(suffix))
+        .map_or(text.len(), |suffix| text.len() - suffix.len())
+}
+
 pub struct CoshCore {
     pub config: CoreConfig,
     pub provider: Box<dyn ContentGenerator>,
@@ -934,6 +945,9 @@ impl CoshCore {
             let mut text_block_started = false;
             let mut thinking_block_started = false;
             let mut suppress_stream_text = false;
+            // Keep a possible prefix of the in-band marker out of the live
+            // stream until the next chunk proves it is ordinary text.
+            let mut pending_question_marker = String::new();
             let mut tool_call_seen = false;
             let mut message_end_seen = false;
             // Only the in-band question route may hide assistant text. With the
@@ -1006,8 +1020,25 @@ impl CoshCore {
                             break;
                         }
                         if !suppress_stream_text && !tool_call_seen {
-                            if in_band_questions_enabled && text_buf.contains(IN_BAND_MARKER) {
-                                suppress_stream_text = true;
+                            if in_band_questions_enabled {
+                                pending_question_marker.push_str(&delta);
+                                if text_buf.contains(IN_BAND_MARKER) {
+                                    suppress_stream_text = true;
+                                    pending_question_marker.clear();
+                                } else {
+                                    let safe_len = safe_text_prefix_len(
+                                        &pending_question_marker,
+                                        IN_BAND_MARKER,
+                                    );
+                                    if safe_len > 0 {
+                                        let safe = pending_question_marker[..safe_len].to_string();
+                                        pending_question_marker.drain(..safe_len);
+                                        self.emit(
+                                            writer,
+                                            &OutputMessage::stream_text_delta(block_index, &safe),
+                                        );
+                                    }
+                                }
                             } else {
                                 self.emit(
                                     writer,
@@ -1252,6 +1283,13 @@ impl CoshCore {
             let emit_visible_text = tool_calls.is_empty()
                 && !text_buf.is_empty()
                 && !(in_band_questions_enabled && text_buf.contains(IN_BAND_MARKER));
+            if emit_visible_text && !pending_question_marker.is_empty() {
+                self.emit(
+                    writer,
+                    &OutputMessage::stream_text_delta(block_index, &pending_question_marker),
+                );
+                pending_question_marker.clear();
+            }
             let _ = block_index;
             self.emit(writer, &OutputMessage::stream_message_stop());
 
