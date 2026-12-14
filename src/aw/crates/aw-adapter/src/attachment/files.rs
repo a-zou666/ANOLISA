@@ -1,5 +1,7 @@
 //! Preserve the latest native settings and retain a displaced concurrent write.
 
+mod publication;
+
 use crate::Result;
 use std::{
     fs::{self, File, OpenOptions},
@@ -81,17 +83,13 @@ pub(super) fn update(
     {
         return Err(std::io::Error::last_os_error().into());
     }
-    File::open(parent)?.sync_all()?;
-    if read(next.path())? != original {
-        let (_, retained) = next.keep().map_err(|error| error.error)?;
-        return Err(format!(
-            "concurrent native settings write retained at {}; review before retrying",
-            retained.display()
-        )
-        .into());
-    }
-    // Drop removes only the displaced snapshot, never the newly published file.
-    Ok(())
+    publication::complete(next, |displaced| {
+        File::open(parent)?.sync_all()?;
+        if read(displaced)? != original {
+            return Err("configuration changed at publication".into());
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn directory(path: &Path) -> Result<()> {
@@ -114,6 +112,34 @@ pub(super) fn directory(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn displaced_native_read_errors_preserve_the_settings_for_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        for unsafe_mode in [true, false] {
+            let mut displaced = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+            displaced.write_all(b"concurrent native settings").unwrap();
+            if unsafe_mode {
+                fs::set_permissions(displaced.path(), fs::Permissions::from_mode(0o666)).unwrap();
+            } else {
+                displaced.as_file().set_len(1024 * 1024 + 1).unwrap();
+            }
+            let retained = displaced.path().to_owned();
+            let expected = fs::read(&retained).unwrap();
+            let error = publication::complete(displaced, |path| {
+                read(path)?;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(fs::read(&retained).unwrap(), expected);
+            assert!(error.to_string().contains(if unsafe_mode {
+                "unsafe native file"
+            } else {
+                "native file exceeds 1 MiB"
+            }));
+            assert!(error.to_string().contains(retained.to_str().unwrap()));
+        }
+    }
 
     #[test]
     fn settings_updates_preserve_native_data_and_reject_symlinks_and_racing_edits() {
