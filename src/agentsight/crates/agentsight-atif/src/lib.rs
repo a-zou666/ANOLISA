@@ -530,6 +530,8 @@ impl Step {
 /// Root-level ATIF trajectory object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AtifTrajectory {
+    // Keep permissive deserialization for existing consumers; raw JSON validation
+    // requires an explicit version before this compatibility default is applied.
     #[serde(default = "default_schema_version")]
     pub schema_version: String,
     pub agent: Agent,
@@ -577,6 +579,32 @@ impl AtifTrajectory {
         self.validate_step_ids_in("")
     }
 
+    /// Validate that this trajectory and every embedded subagent use the
+    /// schema version implemented by this crate.
+    ///
+    /// # Errors
+    /// Returns a message naming the unsupported version and trajectory.
+    fn validate_schema_versions(&self) -> Result<(), String> {
+        self.validate_schema_versions_in("")
+    }
+
+    fn validate_schema_versions_in(&self, context: &str) -> Result<(), String> {
+        if self.schema_version != ATIF_SCHEMA_VERSION {
+            return Err(format!(
+                "{context}Unsupported ATIF schema version {:?}; expected {:?}",
+                self.schema_version, ATIF_SCHEMA_VERSION
+            ));
+        }
+        for (index, child) in self.subagent_trajectories.iter().flatten().enumerate() {
+            let label = match child.trajectory_id.as_deref() {
+                Some(id) if !id.trim().is_empty() => id.to_string(),
+                _ => format!("#{index}"),
+            };
+            child.validate_schema_versions_in(&format!("Subagent trajectory {label}: "))?;
+        }
+        Ok(())
+    }
+
     fn validate_step_ids_in(&self, context: &str) -> Result<(), String> {
         for (i, step) in self.steps.iter().enumerate() {
             if step.step_id != i + 1 {
@@ -605,14 +633,52 @@ impl AtifTrajectory {
 
 /// Validate an ATIF trajectory from a JSON string.
 ///
+/// Every trajectory, including embedded subagents, must explicitly declare
+/// `schema_version`; the deserialization compatibility default is not sufficient.
+///
 /// # Errors
 /// Returns a message on parse failure, schema mismatch, or bad step ids.
 pub fn validate_trajectory_str(json: &str) -> Result<AtifTrajectory, String> {
     let data: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    validate_schema_version_presence(&data, "")?;
     let trajectory: AtifTrajectory =
         serde_json::from_value(data).map_err(|e| format!("Schema validation failed: {e}"))?;
+    trajectory.validate_schema_versions()?;
     trajectory.validate_step_ids()?;
     Ok(trajectory)
+}
+
+fn validate_schema_version_presence(
+    value: &serde_json::Value,
+    context: &str,
+) -> Result<(), String> {
+    // Serde validates object/array shapes and version types after this check.
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    if !object.contains_key("schema_version") {
+        return Err(format!(
+            "{context}Schema validation failed: missing field `schema_version`"
+        ));
+    }
+
+    if let Some(children) = object
+        .get("subagent_trajectories")
+        .and_then(serde_json::Value::as_array)
+    {
+        for (index, child) in children.iter().enumerate() {
+            let child_id = child
+                .get("trajectory_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.trim().is_empty());
+            let label = child_id.map_or_else(|| format!("#{index}"), str::to_owned);
+            validate_schema_version_presence(
+                child,
+                &format!("{context}Subagent trajectory {label}: "),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -731,6 +797,7 @@ mod tests {
             "steps": [{"step_id": 1, "source": "user", "message": null}]
         }"#;
         let traj: AtifTrajectory = serde_json::from_str(json).expect("null message parses");
+        assert_eq!(traj.schema_version, ATIF_SCHEMA_VERSION);
         assert_eq!(traj.steps[0].message, "");
 
         let round_trip = serde_json::to_value(&traj).expect("trajectory serializes");
@@ -805,6 +872,51 @@ mod tests {
         let mut traj = minimal_trajectory();
         traj.steps[0].step_id = 5;
         assert!(traj.validate_step_ids().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_unsupported_schema_versions() {
+        let mut traj = minimal_trajectory();
+        traj.schema_version = "ATIF-v99".into();
+        let json = serde_json::to_string(&traj).unwrap();
+        let error = validate_trajectory_str(&json).expect_err("unsupported versions must fail");
+        assert!(error.contains("ATIF-v99"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn validate_rejects_missing_root_schema_version() {
+        let mut value = serde_json::to_value(minimal_trajectory()).unwrap();
+        value
+            .as_object_mut()
+            .expect("trajectory serializes as an object")
+            .remove("schema_version");
+
+        let error = validate_trajectory_str(&value.to_string())
+            .expect_err("root schema_version is required in raw JSON");
+        assert!(error.contains("missing field `schema_version`"), "{error}");
+    }
+
+    #[test]
+    fn validate_rejects_missing_subagent_schema_version() {
+        let child = serde_json::to_value(minimal_trajectory()).unwrap();
+        let mut missing_version = child.clone();
+        missing_version
+            .as_object_mut()
+            .expect("child trajectory serializes as an object")
+            .remove("schema_version");
+
+        for depth in 1..=2 {
+            let mut value = missing_version.clone();
+            for _ in 0..depth {
+                let mut parent = child.clone();
+                parent["subagent_trajectories"] = serde_json::json!([child, value]);
+                value = parent;
+            }
+            let error = validate_trajectory_str(&value.to_string())
+                .expect_err("subagent schema_version is required in raw JSON");
+            assert_eq!(error.matches("Subagent trajectory #1").count(), depth);
+            assert!(error.contains("missing field `schema_version`"), "{error}");
+        }
     }
 
     fn atif_json(trajectory_id: &str, step_ids: &[u64], subagents: &[String]) -> String {
