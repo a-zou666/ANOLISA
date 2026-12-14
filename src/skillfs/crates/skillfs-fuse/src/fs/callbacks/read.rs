@@ -16,6 +16,22 @@ use crate::security::{SkillEventAction, SkillEventKind};
 use crate::sync::SyncEvent;
 use crate::sys::errno;
 
+fn check_discover_open(path_type: &PathType, flags: i32) -> Result<(), i32> {
+    // Linux permits O_RDONLY | O_TRUNC to truncate a backing file. Apply the
+    // read-only namespace contract before any physical open or truncation.
+    if flags & (libc::O_ACCMODE | libc::O_TRUNC) == libc::O_RDONLY {
+        return Ok(());
+    }
+    match path_type {
+        PathType::SkillMd { skill_name } | PathType::Passthrough { skill_name, .. }
+            if is_skill_discover_path(skill_name) =>
+        {
+            Err(libc::EROFS)
+        }
+        _ => Ok(()),
+    }
+}
+
 impl SkillFs {
     pub(in crate::fs) fn read_impl(
         &mut self,
@@ -317,7 +333,6 @@ impl SkillFs {
         let path_type = self.parse_fuse_path(Path::new(&path));
         let access_mode = flags & libc::O_ACCMODE;
         let is_write = access_mode == libc::O_WRONLY || access_mode == libc::O_RDWR;
-
         // Virtual directory types: return EISDIR for file open
         match &path_type {
             PathType::Root | PathType::SkillsDir | PathType::InboxDir => {
@@ -325,7 +340,6 @@ impl SkillFs {
                 return;
             }
             PathType::SkillDir { skill_name } => {
-                // skill-discover dir opened for write → EROFS
                 if skill_name == "skill-discover" && is_write {
                     reply.error(libc::EROFS);
                     return;
@@ -373,20 +387,6 @@ impl SkillFs {
                 }
             }
             _ => {}
-        }
-
-        // skill-discover/SKILL.md is always read-only
-        if let PathType::SkillMd { ref skill_name } = path_type {
-            if skill_name == "skill-discover" {
-                if is_write {
-                    reply.error(libc::EROFS);
-                    return;
-                }
-                // Read-only open for virtual skill-discover SKILL.md
-                let fh = self.handles.allocate(ino, flags, None, None);
-                reply.opened(fh, 0);
-                return;
-            }
         }
 
         // Trusted `.skill-meta` read-path gate. Untrusted callers are
@@ -646,10 +646,19 @@ impl SkillFs {
             }
         }
 
-        // skill-discover passthrough paths are read-only
-        if let PathType::Passthrough { ref skill_name, .. } = path_type {
-            if is_skill_discover_path(skill_name) && is_write {
-                reply.error(libc::EROFS);
+        // Run after directory type checks so O_RDONLY | O_TRUNC keeps the
+        // expected EISDIR result for directories in this read-only namespace.
+        if let Err(err) = check_discover_open(&path_type, flags) {
+            reply.error(err);
+            return;
+        }
+
+        // skill-discover/SKILL.md is always read-only
+        if let PathType::SkillMd { ref skill_name } = path_type {
+            if skill_name == "skill-discover" {
+                // Read-only open for virtual skill-discover SKILL.md
+                let fh = self.handles.allocate(ino, flags, None, None);
+                reply.opened(fh, 0);
                 return;
             }
         }
@@ -1050,5 +1059,41 @@ impl SkillFs {
             Some(Err(e)) => reply.error(errno(&e)),
             None => reply.error(libc::EBADF),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_open_rejects_truncate_before_access_mode_is_considered() {
+        let path_type = PathType::Passthrough {
+            skill_name: "skill-discover".to_owned(),
+            relative_path: std::path::PathBuf::from("notes.txt"),
+        };
+
+        assert_eq!(
+            check_discover_open(&path_type, libc::O_RDONLY | libc::O_TRUNC),
+            Err(libc::EROFS)
+        );
+        assert_eq!(
+            check_discover_open(&path_type, libc::O_WRONLY),
+            Err(libc::EROFS)
+        );
+        assert_eq!(check_discover_open(&path_type, libc::O_RDONLY), Ok(()));
+    }
+
+    #[test]
+    fn discover_open_guard_does_not_reject_ordinary_skills() {
+        let path_type = PathType::Passthrough {
+            skill_name: "ordinary-skill".to_owned(),
+            relative_path: std::path::PathBuf::from("notes.txt"),
+        };
+
+        assert_eq!(
+            check_discover_open(&path_type, libc::O_RDONLY | libc::O_TRUNC),
+            Ok(())
+        );
     }
 }

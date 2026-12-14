@@ -269,3 +269,44 @@ fn ordinary_skill_mutations_still_passthrough() {
     assert!(!fx.source().join("test-skill/workdir").exists());
     assert!(!fx.source().join("test-skill/moved.txt").exists());
 }
+
+#[test]
+fn read_only_truncate_open_cannot_modify_discover_backing_files() {
+    if !common::fuse_available() {
+        eprintln!(
+            "SKIP read_only_truncate_open_cannot_modify_discover_backing_files: FUSE not available"
+        );
+        return;
+    }
+
+    let fx = MountFixture::normal(|src| {
+        create_skill_dir(src, "test-skill");
+        seed_discover_backing(src);
+        std::fs::write(src.join("skill-discover/SKILL.md"), b"backing manifest\n")
+            .expect("seed discover manifest");
+    });
+
+    for relative in ["notes.txt", "SKILL.md"] {
+        let error = std::fs::OpenOptions::new()
+            .read(true)
+            .truncate(true)
+            .open(fx.skill_path("skill-discover").join(relative))
+            .expect_err("read-only truncate open must be rejected");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EROFS),
+            "O_RDONLY | O_TRUNC on skill-discover/{relative} must return EROFS"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read(fx.source().join("skill-discover/notes.txt"))
+            .expect("discover backing notes survive"),
+        b"discover notes\n"
+    );
+    assert_eq!(
+        std::fs::read(fx.source().join("skill-discover/SKILL.md"))
+            .expect("discover backing manifest survives"),
+        b"backing manifest\n"
+    );
+}
