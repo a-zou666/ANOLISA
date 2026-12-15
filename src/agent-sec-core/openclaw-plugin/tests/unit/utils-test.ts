@@ -12,6 +12,8 @@ import { resolve } from "node:path";
 import {
   buildTraceContext,
   callAgentSecCli,
+  isHookPolicyValue,
+  normalizeHookPolicy,
   truncateApprovalText,
   type TraceContext,
   _resetCliMock,
@@ -50,6 +52,21 @@ describe("utils", () => {
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("rejects inherited object property names as hook policies", () => {
+    for (const value of ["constructor", "toString", "__proto__"]) {
+      assert.equal(isHookPolicyValue(value), false, value);
+      assert.equal(normalizeHookPolicy(value, "block"), "block", value);
+    }
+  });
+
+  it("accepts only declared hook policies and aliases", () => {
+    for (const value of ["observe", "warn", "ask", "block", "debug", "deny"]) {
+      assert.equal(isHookPolicyValue(value), true, value);
+    }
+    assert.equal(normalizeHookPolicy("debug", "block"), "observe");
+    assert.equal(normalizeHookPolicy("deny", "observe"), "block");
   });
 
   for (const length of [0, 255, 256]) {
@@ -199,7 +216,15 @@ describe("utils", () => {
     assert.equal(capturedArgs?.[2], "scan-code");
   });
 
-  it("callAgentSecCli injects trace context before the subcommand for execFile", async () => {
+  it(
+    "callAgentSecCli injects trace context before the subcommand for execFile",
+    {
+      // This fixture is a POSIX shebang script. Windows execFile cannot launch
+      // it by its extensionless PATH entry; the mock-based test above covers
+      // argument ordering on every platform.
+      skip: process.platform === "win32",
+    },
+    async () => {
     const tempDir = mkdtempSync(resolve(tmpdir(), "openclaw-utils-"));
     tempDirs.push(tempDir);
     const capturePath = resolve(tempDir, "args.json");
@@ -228,7 +253,8 @@ describe("utils", () => {
       JSON.stringify({ trace_id: "trace-1", tool_call_id: "tool-1" }),
     ]);
     assert.equal(capturedArgs[2], "scan-code");
-  });
+    },
+  );
 
   it("preserves spawn error details when agent-sec-cli cannot be started", async () => {
     process.env.PATH = "";

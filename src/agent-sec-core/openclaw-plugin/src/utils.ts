@@ -35,14 +35,19 @@ export function envFlagEnabled(name: string, defaultValue = true): boolean {
 export function normalizeHookPolicy(value: unknown, defaultValue: HookPolicy): HookPolicy {
   if (typeof value !== "string") return defaultValue;
   const normalized = value.trim().toLowerCase();
-  const policy = HOOK_POLICY_ALIASES[normalized] ?? normalized;
+  const policy = Object.hasOwn(HOOK_POLICY_ALIASES, normalized)
+    ? HOOK_POLICY_ALIASES[normalized]
+    : normalized;
   return HOOK_POLICIES.has(policy as HookPolicy) ? (policy as HookPolicy) : defaultValue;
 }
 
 export function isHookPolicyValue(value: unknown): boolean {
   if (typeof value !== "string") return false;
   const normalized = value.trim().toLowerCase();
-  return normalized in HOOK_POLICY_ALIASES || HOOK_POLICIES.has(normalized as HookPolicy);
+  return (
+    Object.hasOwn(HOOK_POLICY_ALIASES, normalized) ||
+    HOOK_POLICIES.has(normalized as HookPolicy)
+  );
 }
 
 export function envHookPolicy(name: string, defaultValue: HookPolicy): HookPolicy {
