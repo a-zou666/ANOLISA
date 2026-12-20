@@ -261,7 +261,7 @@ impl MemoryService {
     /// MemoryService: clean the session directory if we still hold the only Arc.
     pub fn try_end_session(&self, action: EndAction) {
         if let Some(arc) = &self.session {
-            if action == EndAction::Discard {
+            if action == EndAction::Discard && Arc::strong_count(arc) == 1 {
                 let root = arc.root().to_path_buf();
                 if root.exists() {
                     if let Err(e) = std::fs::remove_dir_all(&root) {
@@ -1482,5 +1482,35 @@ mod incremental_consolidation_tests {
             "skipped calls must not advance the counter"
         );
         assert!(!consolidating.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod try_end_session_tests {
+    use super::*;
+
+    #[test]
+    fn discard_keeps_session_dir_while_another_holder_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().join("store").to_string_lossy().to_string();
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.session.base_dir =
+            tmp.path().join("sessions").to_string_lossy().to_string();
+        let svc = MemoryService::new(config).unwrap();
+        let session = Arc::clone(svc.session.as_ref().expect("session must start"));
+        let root = session.root().to_path_buf();
+        assert!(root.exists());
+
+        svc.try_end_session(EndAction::Discard);
+        assert!(
+            root.exists(),
+            "session dir removed while another Arc holder still uses it"
+        );
+
+        drop(session);
+        svc.try_end_session(EndAction::Discard);
+        assert!(!root.exists(), "last holder must discard the session dir");
     }
 }
