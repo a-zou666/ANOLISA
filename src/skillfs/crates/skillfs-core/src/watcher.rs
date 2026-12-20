@@ -624,12 +624,30 @@ fn is_directory_entry(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
+#[cfg(test)]
+#[test]
+fn manifest_rename_from_is_reported_as_deleted() {
+    use notify::event::{ModifyKind, RenameMode};
+
+    let source = Path::new("skillfs-watch-source");
+    let manifest = source.join("alpha").join("SKILL.md");
+    let event = classify_event(
+        source,
+        &manifest,
+        notify::EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+        &HashSet::new(),
+    );
+
+    assert!(matches!(event, Some(SkillEvent::Deleted(path)) if path == manifest));
+}
+
 fn classify_event(
     source: &Path,
     path: &Path,
     kind: notify::EventKind,
     known_dirs: &HashSet<PathBuf>,
 ) -> Option<SkillEvent> {
+    use notify::event::{ModifyKind, RenameMode};
     use notify::EventKind;
 
     let is_skill_md = path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md");
@@ -661,12 +679,14 @@ fn classify_event(
     if is_manifest_under_source {
         match kind {
             EventKind::Create(_) => Some(SkillEvent::Created(path.to_path_buf())),
+            EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                Some(SkillEvent::Deleted(path.to_path_buf()))
+            }
             EventKind::Modify(_) => Some(SkillEvent::Modified(path.to_path_buf())),
             EventKind::Remove(_) => Some(SkillEvent::Deleted(path.to_path_buf())),
             _ => None,
         }
     } else if is_immediate_child {
-        use notify::event::{ModifyKind, RenameMode};
         match kind {
             EventKind::Create(_) if is_directory_entry(path) => {
                 Some(SkillEvent::DirCreated(path.to_path_buf()))
