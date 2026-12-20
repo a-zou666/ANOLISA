@@ -266,6 +266,8 @@ fn rule_change(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Consolidate
     for window in entries.windows(2) {
         if window[0].tool == "mem_edit"
             && window[1].tool == "mem_read"
+            && window[0].ok
+            && window[1].ok
             && !window[0].path.is_empty()
             && window[0].path == window[1].path
         {
@@ -715,6 +717,31 @@ mod tests {
         assert_eq!(facts.len(), 1);
         assert!(facts[0].title.contains("验证"));
         assert!(facts[0].confidence >= 0.85);
+    }
+
+    #[test]
+    fn rule3_requires_successful_edit_and_read_for_verification() {
+        let entries = vec![
+            make_entry(
+                "mem_edit",
+                "src/failed-edit.rs",
+                false,
+                Some("permission denied"),
+            ),
+            make_entry("mem_read", "src/failed-edit.rs", true, None),
+            make_entry("mem_edit", "src/failed-read.rs", true, None),
+            make_entry(
+                "mem_read",
+                "src/failed-read.rs",
+                false,
+                Some("file not found"),
+            ),
+        ];
+        let facts = rule_change(&entries, "sid");
+        assert!(
+            facts.is_empty(),
+            "unverified edit/read pairs must not emit change facts: {facts:?}"
+        );
     }
 
     #[test]
