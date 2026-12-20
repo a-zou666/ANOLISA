@@ -69,7 +69,7 @@ pub struct MemoryConfig {
     /// "isolated" (each agent only sees its own memories), or
     /// "filter" (each agent sees its own + unscoped memories).
     /// Agent identity comes from MCP_CLIENT_NAME environment variable.
-    #[serde(default)]
+    #[serde(default = "default_agent_scope")]
     pub agent_scope: String,
     /// Maximum bytes returned by a single mem_read call. Files exceeding
     /// this cap are rejected with InvalidArgument to prevent multi-GB
@@ -109,7 +109,7 @@ impl Default for MemoryConfig {
             git: crate::git_repo::GitConfig::default(),
             consolidation: ConsolidationConfig::default(),
             snapshot_reclaim: SnapshotReclaimConfig::default(),
-            agent_scope: "shared".to_string(),
+            agent_scope: default_agent_scope(),
             max_read_bytes: default_max_read_bytes(),
             max_write_bytes: default_max_write_bytes(),
             max_append_bytes: default_max_append_bytes(),
@@ -364,6 +364,10 @@ impl Profile {
 
 fn default_profile() -> Profile {
     Profile::Advanced
+}
+
+fn default_agent_scope() -> String {
+    "shared".to_string()
 }
 
 fn default_max_read_bytes() -> u64 {
@@ -864,6 +868,12 @@ mod tests {
         assert!(cfg.memory.consolidation.max_facts > 0);
         cfg.validate()
             .expect("shipped default.toml must stay inside the validated ranges");
+    }
+
+    #[test]
+    fn omitted_agent_scope_defaults_to_shared() {
+        let cfg: AppConfig = toml::from_str("[memory]\n").expect("empty memory section must parse");
+        assert_eq!(cfg.memory.agent_scope, "shared");
     }
 
     /// Load `toml_src` through the real file path. `toml::from_str` alone
