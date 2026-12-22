@@ -119,6 +119,75 @@ fn status_distinguishes_first_use_from_corrupt_preferences() {
 }
 
 #[test]
+fn user_paths_relocate_guide_preferences_with_cosh_home() {
+    let _guard = crate::diagnostics::test_env::env_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let cosh_a = temp.path().join("cosh-a");
+    let cosh_b = temp.path().join("cosh-b");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cosh_a).unwrap();
+    fs::create_dir_all(&cosh_b).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&cosh_a, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&cosh_b, fs::Permissions::from_mode(0o700)).unwrap();
+
+    struct EnvRestore {
+        home: Option<OsString>,
+        cosh_home: Option<OsString>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.cosh_home {
+                Some(value) => std::env::set_var("COSH_HOME", value),
+                None => std::env::remove_var("COSH_HOME"),
+            }
+        }
+    }
+
+    let _restore = EnvRestore {
+        home: std::env::var_os("HOME"),
+        cosh_home: std::env::var_os("COSH_HOME"),
+    };
+
+    std::env::set_var("HOME", &home);
+    std::env::set_var("COSH_HOME", &cosh_a);
+    let paths_a = UserPaths::from_env();
+    assert_eq!(
+        paths_a.cosh_dir.as_deref(),
+        Some(cosh_a.join("cosh").as_path())
+    );
+    assert_eq!(run(&["off"], &paths_a).exit_code, 0);
+    assert!(cosh_a.join("cosh/guide/preferences.json").exists());
+    assert!(!home
+        .join(".copilot-shell/cosh/guide/preferences.json")
+        .exists());
+    assert!(
+        !store(&paths_a)
+            .load_preferences()
+            .unwrap()
+            .unwrap()
+            .guide_enabled
+    );
+
+    std::env::set_var("COSH_HOME", &cosh_b);
+    let paths_b = UserPaths::from_env();
+    assert_eq!(
+        paths_b.cosh_dir.as_deref(),
+        Some(cosh_b.join("cosh").as_path())
+    );
+    assert!(!cosh_b.join("cosh/guide/preferences.json").exists());
+    let status_b = run(&["status"], &paths_b);
+    assert_eq!(status_b.exit_code, 0);
+    assert!(status_b.stdout.contains("default"));
+}
+
+#[test]
 fn off_reports_runtime_closed_when_persistence_fails() {
     let (_temp, paths) = fixture(true);
     let store = store(&paths);

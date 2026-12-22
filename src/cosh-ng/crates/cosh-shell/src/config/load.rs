@@ -130,8 +130,15 @@ pub(super) fn config_read_file_path_for_home(home: &Path) -> PathBuf {
     home.join(".copilot-shell/config.toml")
 }
 
+pub(super) fn copilot_shell_root_dir() -> Option<PathBuf> {
+    std::env::var_os("COSH_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs_next_or_home().map(|d| d.join(".copilot-shell")))
+}
+
 pub(super) fn copilot_shell_cosh_dir() -> Option<PathBuf> {
-    dirs_next_or_home().map(|d| d.join(".copilot-shell/cosh"))
+    copilot_shell_root_dir().map(|d| d.join("cosh"))
 }
 
 pub(super) fn dirs_next_or_home() -> Option<PathBuf> {

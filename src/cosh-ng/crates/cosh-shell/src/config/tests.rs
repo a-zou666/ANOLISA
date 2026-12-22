@@ -169,6 +169,58 @@ fn cosh_state_paths_use_copilot_shell_cosh_dir() {
 }
 
 #[test]
+fn copilot_shell_cosh_dir_respects_non_empty_cosh_home() {
+    let _guard = crate::diagnostics::test_env::env_guard();
+    let saved_home = std::env::var_os("HOME");
+    let saved_cosh_home = std::env::var_os("COSH_HOME");
+
+    struct EnvRestore {
+        home: Option<std::ffi::OsString>,
+        cosh_home: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.cosh_home {
+                Some(value) => std::env::set_var("COSH_HOME", value),
+                None => std::env::remove_var("COSH_HOME"),
+            }
+        }
+    }
+
+    let _restore = EnvRestore {
+        home: saved_home,
+        cosh_home: saved_cosh_home,
+    };
+
+    let home = temp_home_path("cosh-home-fallback");
+    let custom = temp_home_path("cosh-home-custom");
+    std::env::set_var("HOME", &home);
+
+    std::env::remove_var("COSH_HOME");
+    assert_eq!(
+        super::load::copilot_shell_cosh_dir(),
+        Some(home.join(".copilot-shell/cosh"))
+    );
+
+    std::env::set_var("COSH_HOME", "");
+    assert_eq!(
+        super::load::copilot_shell_cosh_dir(),
+        Some(home.join(".copilot-shell/cosh"))
+    );
+
+    std::env::set_var("COSH_HOME", &custom);
+    assert_eq!(
+        super::load::copilot_shell_cosh_dir(),
+        Some(custom.join("cosh"))
+    );
+}
+
+#[test]
 fn parse_language_setting_accepts_canonical_values_and_aliases() {
     assert_eq!(
         parse_language_setting("auto").map(LanguageSetting::as_config_value),
