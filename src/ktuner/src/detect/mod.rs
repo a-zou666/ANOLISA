@@ -106,6 +106,44 @@ mod java_application_argument_regressions {
     }
 
     #[test]
+    fn java_empty_option_values_do_not_shift_entrypoint_to_arguments() {
+        for cmdline in [
+            "java\0-cp\0\0Report\0kafka",
+            "java\0-cp\0\0Report\0kafka\0",
+            "java\0-classpath\0\0Report\0kafka",
+            "java\0-classpath\0\0Report\0kafka\0",
+            "java\0--class-path\0\0Report\0kafka",
+            "java\0--class-path\0\0Report\0kafka\0",
+            "java\0--module-path\0\0Report\0kafka",
+            "java\0--module-path\0\0Report\0kafka\0",
+            "java\0\0kafka.Kafka",
+            "java\0-jar\0\0kafka.Kafka",
+            "",
+            "\0",
+        ] {
+            assert_eq!(runtime_service_from_cmdline(cmdline), None, "{cmdline:?}");
+        }
+    }
+
+    #[test]
+    fn java_empty_class_path_preserves_main_class_identity() {
+        for cmdline in [
+            "java\0-cp\0\0kafka.Kafka\0elasticsearch",
+            "java\0-cp\0\0kafka.Kafka\0elasticsearch\0",
+            "java\0-classpath\0\0kafka.Kafka\0elasticsearch",
+            "java\0-classpath\0\0kafka.Kafka\0elasticsearch\0",
+            "java\0--class-path\0\0kafka.Kafka\0elasticsearch",
+            "java\0--class-path\0\0kafka.Kafka\0elasticsearch\0",
+        ] {
+            assert_eq!(
+                runtime_service_from_cmdline(cmdline),
+                Some("kafka"),
+                "{cmdline:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_java_client_argument_must_not_trigger_streaming_read_ahead() {
         let mut processes = vec![ProcessInfo {
             name: "java".into(),
@@ -2384,11 +2422,20 @@ const RUNTIME_SERVICE_MARKERS: &[(&str, &str)] = &[
 /// only as a whole consecutive run of name tokens, so `sparklesh` or
 /// `etcdbackup` no longer satisfy `spark`/`etcd`.
 fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
+    // Preserve interior empty argv entries (for example `-cp ""`) so a
+    // value-taking option never consumes the following entrypoint argument.
+    fn cmdline_args(line: &str) -> std::str::Split<'_, char> {
+        let trimmed = line.strip_suffix('\0').unwrap_or(line);
+        let mut iter = trimmed.split('\0');
+        if trimmed.is_empty() {
+            let _ = iter.next();
+        }
+        iter
+    }
     // Java exposes one entrypoint; retain the existing candidate scan for
     // other runtimes whose launch contracts differ.
     let mut candidates: Vec<&str> = Vec::new();
-    let nonempty: fn(&&str) -> bool = |value| !value.is_empty();
-    let mut args = cmdline.split('\0').filter(nonempty);
+    let mut args = cmdline_args(cmdline);
     let is_java = args
         .clone()
         .next()
@@ -2409,7 +2456,7 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
             // on the command line. Preserve the old scan instead of guessing.
             bound_java_entrypoint = false;
             candidates.clear();
-            args = cmdline.split('\0').filter(nonempty);
+            args = cmdline_args(cmdline);
             continue;
         } else if bound_java_entrypoint && arg.starts_with("-D") {
             // An application started by a generic launcher carries its identity
@@ -2422,10 +2469,12 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
                 if bound_java_entrypoint && argument_files_enabled && is_argument_file(entrypoint) {
                     bound_java_entrypoint = false;
                     candidates.clear();
-                    args = cmdline.split('\0').filter(nonempty);
+                    args = cmdline_args(cmdline);
                     continue;
                 }
-                candidates.push(entrypoint);
+                if !entrypoint.is_empty() {
+                    candidates.push(entrypoint);
+                }
             }
             if bound_java_entrypoint {
                 break;
@@ -2457,11 +2506,13 @@ fn runtime_service_from_cmdline(cmdline: &str) -> Option<&'static str> {
                 if bound_java_entrypoint && argument_files_enabled && is_argument_file(value) {
                     bound_java_entrypoint = false;
                     candidates.clear();
-                    args = cmdline.split('\0').filter(nonempty);
+                    args = cmdline_args(cmdline);
                 }
             }
         } else if !arg.starts_with('-') {
-            candidates.push(arg);
+            if !arg.is_empty() {
+                candidates.push(arg);
+            }
             // Java passes everything after its main class/source or JAR to
             // the application; those values cannot identify the JVM's service.
             if bound_java_entrypoint {
