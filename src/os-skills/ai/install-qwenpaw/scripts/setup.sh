@@ -37,6 +37,46 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 QWENPAW_DIR="$HOME/.qwenpaw"
 SECRET_DIR="$HOME/.qwenpaw.secret"
+PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
+LOG_FILE="$QWENPAW_DIR/qwenpaw.log"
+
+# Reject unsafe configuration paths before installing anything or changing the
+# user's shell configuration. Checking each directory and runtime file also
+# catches symlinked parents before later commands can follow them.
+_validate_config_dirs() {
+  local path
+  for path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" \
+    "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
+    if [ -L "$path" ]; then
+      echo "错误: 配置目录不能是符号链接: $path" >&2
+      return 1
+    fi
+    if [ -e "$path" ] && [ ! -d "$path" ]; then
+      echo "错误: 配置路径不是目录: $path" >&2
+      return 1
+    fi
+  done
+  for path in "$SECRET_DIR" "$SECRET_DIR/providers" \
+    "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
+    if [ -L "$path" ]; then
+      echo "错误: 密钥目录不能是符号链接: $path" >&2
+      return 1
+    fi
+    if [ -e "$path" ] && [ ! -d "$path" ]; then
+      echo "错误: 密钥路径不是目录: $path" >&2
+      return 1
+    fi
+  done
+  if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
+    echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
+    return 1
+  fi
+  if [ -L "$LOG_FILE" ]; then
+    echo "错误: 日志文件不能是符号链接: $LOG_FILE" >&2
+    return 1
+  fi
+}
+_validate_config_dirs || exit 1
 
 echo "=============================="
 echo " QwenPaw 安装部署"
@@ -126,18 +166,6 @@ fi
 
 # ── 步骤 3: 创建目录结构 ──────────────────────────────────
 echo "[3/6] 创建目录结构..."
-for qwenpaw_path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
-  if [ -L "$qwenpaw_path" ]; then
-    echo "错误: 配置目录不能是符号链接: $qwenpaw_path" >&2
-    exit 1
-  fi
-done
-for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
-  if [ -L "$secret_path" ]; then
-    echo "错误: 密钥目录不能是符号链接: $secret_path" >&2
-    exit 1
-  fi
-done
 mkdir -p "$QWENPAW_DIR/media"
 mkdir -p "$QWENPAW_DIR/active_skills"
 mkdir -p "$QWENPAW_DIR/customized_skills"
@@ -358,13 +386,12 @@ fi
 
 # ── 步骤 6: 启动服务 ─────────────────────────────────────
 echo "[6/6] 启动服务..."
-PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
 if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
   echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
   exit 1
 fi
-if [ -L "$QWENPAW_DIR/qwenpaw.log" ]; then
-  echo "错误: 日志文件不能是符号链接: $QWENPAW_DIR/qwenpaw.log" >&2
+if [ -L "$LOG_FILE" ]; then
+  echo "错误: 日志文件不能是符号链接: $LOG_FILE" >&2
   exit 1
 fi
 # 仅停掉上一次由本脚本启动且通过 UID 与命令行校验的 QwenPaw 进程（如果有）

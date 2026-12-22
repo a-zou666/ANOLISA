@@ -314,6 +314,64 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertEqual(list(external.iterdir()), [])
 
+    def test_symlinked_configuration_directories_are_rejected_before_mutation(self):
+        cases = (
+            ("qwenpaw root external", ".qwenpaw", False, True, "符号链接"),
+            ("qwenpaw root in-home alias", ".qwenpaw", True, False, "符号链接"),
+            ("qwenpaw active_skills", ".qwenpaw/active_skills", False, False, "符号链接"),
+            ("qwenpaw child media", ".qwenpaw/media", False, True, "符号链接"),
+            ("secret root", ".qwenpaw.secret", False, False, "符号链接"),
+            ("secret child", ".qwenpaw.secret/providers", False, True, "符号链接"),
+            ("qwenpaw pid", ".qwenpaw/qwenpaw.pid", False, False, "符号链接"),
+            ("qwenpaw log", ".qwenpaw/qwenpaw.log", False, False, "符号链接"),
+        )
+        for label, relative, in_home_target, precreate_bashrc, expected_msg in cases:
+            with self.subTest(path=label), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                home, stubs = tmp / "home", tmp / "stubs"
+                home.mkdir()
+                target = (home / "real-target") if in_home_target else (tmp / "target")
+                target.mkdir()
+                link = home / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                is_file_link = relative.endswith((".pid", ".log"))
+                if is_file_link:
+                    file_target = target / link.name
+                    file_target.write_text("keep\n", encoding="utf-8")
+                    link.symlink_to(file_target)
+                else:
+                    link.symlink_to(target, target_is_directory=True)
+                bashrc = home / ".bashrc"
+                before = b"# preserve existing bashrc\n"
+                if precreate_bashrc:
+                    bashrc.write_bytes(before)
+
+                _create_stubs(stubs)
+                calls = tmp / "installer-calls"
+                for command in ("uv", "curl", "pip"):
+                    stub = stubs / command
+                    stub.write_text(
+                        "#!/usr/bin/env bash\n"
+                        f"printf '%s\\n' '{command} '\"$*\" >> '{calls}'\n"
+                        "exit 1\n",
+                        encoding="utf-8",
+                    )
+                    stub.chmod(0o755)
+
+                res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+
+                self.assertNotEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                self.assertIn(expected_msg, res.stderr)
+                self.assertFalse(calls.exists(), "installer commands must not run")
+                if precreate_bashrc:
+                    self.assertEqual(bashrc.read_bytes(), before)
+                else:
+                    self.assertFalse(bashrc.exists(), ".bashrc must not be created")
+                if is_file_link:
+                    self.assertEqual((target / link.name).read_text(encoding="utf-8"), "keep\n")
+                else:
+                    self.assertEqual(list(target.iterdir()), [])
+
     def test_rejects_symlinked_qwenpaw_log_without_clobbering_target(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
