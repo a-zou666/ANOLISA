@@ -4,6 +4,7 @@ use ktuner_engine::{
     self as engine, category, detect, evaluate, rules, services, tuner, Recommendation,
 };
 use serde_json::json;
+use std::collections::HashSet;
 
 #[derive(Parser)]
 #[command(name = "ktuner", version, about = "Deterministic kernel-tuning engine")]
@@ -351,8 +352,18 @@ fn apply_check_selection(
     Vec<Recommendation>,
     Option<(&'static str, serde_json::Value)>,
 ) {
-    let unmatched = selection.unmatched_report(&in_scope);
-    in_scope.retain(|rec| !selection.drops(&rec.param));
+    if matches!(selection, Selection::All) {
+        return (in_scope, None);
+    }
+    let index = SelectionIndex::new(selection);
+    let scope = NormalizedScope::new(&in_scope, selection);
+    let unmatched = index.unmatched_report(&scope);
+    let mut idx = 0usize;
+    in_scope.retain(|_| {
+        let keep = !index.drops_normalized(scope.norm_at(idx));
+        idx += 1;
+        keep
+    });
     (in_scope, unmatched)
 }
 
@@ -453,6 +464,7 @@ impl<'a> Selection<'a> {
     /// The inert-name report this selection owes, under the flag's own key:
     /// the names that addressed no in-scope recommendation, in the order
     /// given. `None` when no flag was given or every name matched.
+    #[cfg(test)]
     fn unmatched_report(
         self,
         in_scope: &[Recommendation],
@@ -474,6 +486,91 @@ where
     }
 }
 
+/// Pre-normalized index of a [`Selection`]'s requested parameter names so
+/// batch filtering and unmatched-name reporting run in linear time instead of
+/// normalizing every `(recommendation, flag)` pair.
+struct SelectionIndex<'a> {
+    selection: Selection<'a>,
+    normalized_names: Vec<String>,
+    normalized_set: HashSet<String>,
+}
+
+impl<'a> SelectionIndex<'a> {
+    fn new(selection: Selection<'a>) -> Self {
+        let names = selection.names();
+        let mut normalized_names = Vec::with_capacity(names.len());
+        let mut normalized_set = HashSet::with_capacity(names.len());
+        for name in names {
+            let norm = normalize_param(name);
+            normalized_set.insert(norm.clone());
+            normalized_names.push(norm);
+        }
+        Self {
+            selection,
+            normalized_names,
+            normalized_set,
+        }
+    }
+
+    fn drops_normalized(&self, normalized_param: &str) -> bool {
+        match self.selection {
+            Selection::All => false,
+            Selection::Except(_) => self.normalized_set.contains(normalized_param),
+            Selection::Only(_) => !self.normalized_set.contains(normalized_param),
+        }
+    }
+
+    fn drop_reason(&self) -> Option<&'static str> {
+        self.selection.drop_reason()
+    }
+
+    fn unmatched_report(
+        &self,
+        scope: &NormalizedScope,
+    ) -> Option<(&'static str, serde_json::Value)> {
+        let key = self.selection.unmatched_key()?;
+        let unmatched: Vec<&str> = self
+            .selection
+            .names()
+            .iter()
+            .zip(&self.normalized_names)
+            .filter(|(_, norm)| !scope.set.contains(norm.as_str()))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        (!unmatched.is_empty()).then(|| (key, json!(unmatched)))
+    }
+}
+
+/// Pre-normalized view of the in-scope recommendations, computed once per
+/// command when a selection flag is present.
+struct NormalizedScope {
+    names: Vec<String>,
+    set: HashSet<String>,
+}
+
+impl NormalizedScope {
+    fn new(in_scope: &[Recommendation], selection: Selection<'_>) -> Self {
+        if selection.unmatched_key().is_none() {
+            return Self {
+                names: Vec::new(),
+                set: HashSet::new(),
+            };
+        }
+        let mut names = Vec::with_capacity(in_scope.len());
+        let mut set = HashSet::with_capacity(in_scope.len());
+        for rec in in_scope {
+            let norm = normalize_param(&rec.param);
+            set.insert(norm.clone());
+            names.push(norm);
+        }
+        Self { names, set }
+    }
+
+    fn norm_at(&self, index: usize) -> &str {
+        self.names.get(index).map(String::as_str).unwrap_or("")
+    }
+}
+
 /// Why a real `tune` run would leave `rec` out, or `None` when this
 /// environment can take it. Pure, so the applicability filter, the
 /// short-circuit counts and the dry-run preview classify one list
@@ -486,6 +583,22 @@ fn skip_reason<'a>(
     let selection = selection.into();
     if selection.drops(&rec.param) {
         selection.drop_reason()
+    } else if !rec.writable {
+        Some(UNWRITABLE)
+    } else if category::is_runtime_dangerous(&rec.param) {
+        Some(RUNTIME_DANGEROUS)
+    } else {
+        None
+    }
+}
+
+fn skip_reason_indexed(
+    rec: &Recommendation,
+    index: &SelectionIndex<'_>,
+    normalized_param: &str,
+) -> Option<&'static str> {
+    if index.drops_normalized(normalized_param) {
+        index.drop_reason()
     } else if !rec.writable {
         Some(UNWRITABLE)
     } else if category::is_runtime_dangerous(&rec.param) {
@@ -517,15 +630,27 @@ fn predicted_score(eval: &rules::EvalResult, view: &[Recommendation]) -> usize {
 
 /// The `would_skip` payload: every in-scope recommendation a real run would
 /// leave out, in plan order, with the reason it is left out.
+#[cfg(test)]
 fn would_skip_json<'a>(
     in_scope: &[Recommendation],
     selection: impl Into<Selection<'a>>,
 ) -> Vec<serde_json::Value> {
     let selection = selection.into();
+    let index = SelectionIndex::new(selection);
+    let scope = NormalizedScope::new(in_scope, selection);
+    would_skip_json_indexed(in_scope, &index, &scope)
+}
+
+fn would_skip_json_indexed(
+    in_scope: &[Recommendation],
+    index: &SelectionIndex<'_>,
+    scope: &NormalizedScope,
+) -> Vec<serde_json::Value> {
     in_scope
         .iter()
-        .filter_map(|rec| {
-            skip_reason(rec, selection)
+        .enumerate()
+        .filter_map(|(i, rec)| {
+            skip_reason_indexed(rec, index, scope.norm_at(i))
                 .map(|reason| json!({ "param": rec.param, "reason": reason }))
         })
         .collect()
@@ -541,18 +666,15 @@ fn would_skip_json<'a>(
 /// appears only when there is something to say, under the key
 /// [`Selection::unmatched_key`] names, so a run without a selection keeps its
 /// exact old shape.
+#[cfg(test)]
 fn unmatched_exclude_json<'a>(
     in_scope: &[Recommendation],
     selection: impl Into<Selection<'a>>,
 ) -> Option<serde_json::Value> {
     let selection = selection.into();
-    let unmatched: Vec<&str> = selection
-        .names()
-        .iter()
-        .filter(|name| !in_scope.iter().any(|rec| param_matches(&rec.param, name)))
-        .map(String::as_str)
-        .collect();
-    (!unmatched.is_empty()).then(|| json!(unmatched))
+    let index = SelectionIndex::new(selection);
+    let scope = NormalizedScope::new(in_scope, selection);
+    index.unmatched_report(&scope).map(|(_, names)| names)
 }
 
 /// Why `ktuner tune` exited without applying anything. Pure so the
@@ -563,12 +685,24 @@ fn unmatched_exclude_json<'a>(
 /// that survives it (writable, not runtime-dangerous, and not dropped by the
 /// operator's selection). Returns `None` when tune should proceed (at least
 /// one applicable recommendation).
+#[cfg(test)]
 fn tune_short_circuit<'a>(
     in_scope: &[Recommendation],
     applicable: usize,
     selection: impl Into<Selection<'a>>,
 ) -> Option<(serde_json::Value, i32)> {
     let selection = selection.into();
+    let index = SelectionIndex::new(selection);
+    let scope = NormalizedScope::new(in_scope, selection);
+    tune_short_circuit_indexed(in_scope, applicable, &index, &scope)
+}
+
+fn tune_short_circuit_indexed(
+    in_scope: &[Recommendation],
+    applicable: usize,
+    index: &SelectionIndex<'_>,
+    scope: &NormalizedScope,
+) -> Option<(serde_json::Value, i32)> {
     if applicable > 0 {
         return None;
     }
@@ -580,7 +714,7 @@ fn tune_short_circuit<'a>(
         // the selection's own key — instead of vanishing exactly on the hosts
         // with the least output to reconcile.
         let mut body = json!({ "status": "optimal", "applied": 0 });
-        if let Some((key, unmatched)) = selection.unmatched_report(in_scope) {
+        if let Some((key, unmatched)) = index.unmatched_report(scope) {
             body[key] = unmatched;
         }
         return Some((body, 0));
@@ -593,29 +727,30 @@ fn tune_short_circuit<'a>(
     // answers with this body too, and the counts alone cannot be reconciled
     // with what `check` keeps reporting — `would_skip` names the entries, same
     // shape as the preview.
-    let unwritable = in_scope
-        .iter()
-        .filter(|r| skip_reason(r, selection) == Some(UNWRITABLE))
-        .count();
-    let runtime_dangerous = in_scope
-        .iter()
-        .filter(|r| skip_reason(r, selection) == Some(RUNTIME_DANGEROUS))
-        .count();
-    let excluded = in_scope
-        .iter()
-        .filter(|r| skip_reason(r, selection) == Some(EXCLUDED))
-        .count();
-    let not_selected = in_scope
-        .iter()
-        .filter(|r| skip_reason(r, selection) == Some(NOT_SELECTED))
-        .count();
+    let mut unwritable = 0usize;
+    let mut runtime_dangerous = 0usize;
+    let mut excluded = 0usize;
+    let mut not_selected = 0usize;
+    let mut would_skip = Vec::with_capacity(in_scope.len());
+    for (i, rec) in in_scope.iter().enumerate() {
+        if let Some(reason) = skip_reason_indexed(rec, index, scope.norm_at(i)) {
+            match reason {
+                UNWRITABLE => unwritable += 1,
+                RUNTIME_DANGEROUS => runtime_dangerous += 1,
+                EXCLUDED => excluded += 1,
+                NOT_SELECTED => not_selected += 1,
+                _ => {}
+            }
+            would_skip.push(json!({ "param": rec.param, "reason": reason }));
+        }
+    }
     let mut body = json!({
         "status": "blocked",
         "applied": 0,
         "recommendations": in_scope.len(),
         "blocked_unwritable": unwritable,
         "blocked_runtime_dangerous": runtime_dangerous,
-        "would_skip": would_skip_json(in_scope, selection),
+        "would_skip": would_skip,
     });
     // The selection-only keys, and only when they have something to report: a
     // run without the flag keeps the exact shape its consumers already read.
@@ -625,7 +760,7 @@ fn tune_short_circuit<'a>(
     if not_selected > 0 {
         body["blocked_not_selected"] = json!(not_selected);
     }
-    if let Some((key, unmatched)) = selection.unmatched_report(in_scope) {
+    if let Some((key, unmatched)) = index.unmatched_report(scope) {
         body[key] = unmatched;
     }
     Some((
@@ -673,14 +808,26 @@ fn would_clear_json(applicable: &[Recommendation]) -> Vec<&'static str> {
 /// twin, so a selection that leaves the twin out does not leave the kernel
 /// alone, and the preview saying so is the same "one table, named once" rule
 /// the single-parameter preview follows.
+#[cfg(test)]
 fn dry_run_output<'a>(
     in_scope: &[Recommendation],
     applicable: &[Recommendation],
     selection: impl Into<Selection<'a>>,
 ) -> serde_json::Value {
     let selection = selection.into();
+    let index = SelectionIndex::new(selection);
+    let scope = NormalizedScope::new(in_scope, selection);
+    dry_run_output_indexed(in_scope, applicable, &index, &scope)
+}
+
+fn dry_run_output_indexed(
+    in_scope: &[Recommendation],
+    applicable: &[Recommendation],
+    index: &SelectionIndex<'_>,
+    scope: &NormalizedScope,
+) -> serde_json::Value {
     let recs_json: Vec<serde_json::Value> = applicable.iter().map(rec_json).collect();
-    let would_skip = would_skip_json(in_scope, selection);
+    let would_skip = would_skip_json_indexed(in_scope, index, scope);
     let mut body = json!({
         "dry_run": true,
         "status": "planned",
@@ -692,7 +839,7 @@ fn dry_run_output<'a>(
     if !would_clear.is_empty() {
         body["would_clear"] = json!(would_clear);
     }
-    if let Some((key, unmatched)) = selection.unmatched_report(in_scope) {
+    if let Some((key, unmatched)) = index.unmatched_report(scope) {
         body[key] = unmatched;
     }
     body
@@ -714,18 +861,30 @@ fn dry_run_output<'a>(
 /// the short-circuit vocabulary (`optimal` / `blocked`). The short-circuit
 /// body already carries the inert-name report when a selection name did
 /// nothing, so the preview inherits it.
+#[cfg(test)]
 fn dry_run_preview<'a>(
-    mut body: serde_json::Value,
+    body: serde_json::Value,
     in_scope: &[Recommendation],
     selection: impl Into<Selection<'a>>,
 ) -> serde_json::Value {
     let selection = selection.into();
+    let index = SelectionIndex::new(selection);
+    let scope = NormalizedScope::new(in_scope, selection);
+    dry_run_preview_indexed(body, in_scope, &index, &scope)
+}
+
+fn dry_run_preview_indexed(
+    mut body: serde_json::Value,
+    in_scope: &[Recommendation],
+    index: &SelectionIndex<'_>,
+    scope: &NormalizedScope,
+) -> serde_json::Value {
     if let Some(object) = body.as_object_mut() {
         object.insert("dry_run".to_string(), json!(true));
         object
             .entry("would_apply".to_string())
             .or_insert_with(|| json!([]));
-        let would_skip = would_skip_json(in_scope, selection);
+        let would_skip = would_skip_json_indexed(in_scope, index, scope);
         object.insert("blocked".to_string(), json!(would_skip.len()));
         object.insert("would_skip".to_string(), json!(would_skip));
     }
@@ -748,6 +907,7 @@ fn dry_run_preview<'a>(
 /// side effect — the twins the ledger recorded, so `rollback` brings them
 /// back. The key is absent when no write cleared anything, like the
 /// preview's `would_clear`.
+#[cfg(test)]
 fn tune_output<'a>(
     in_scope: &[Recommendation],
     outcome: &tuner::ApplyOutcome,
@@ -756,6 +916,19 @@ fn tune_output<'a>(
     selection: impl Into<Selection<'a>>,
 ) -> serde_json::Value {
     let selection = selection.into();
+    let index = SelectionIndex::new(selection);
+    let scope = NormalizedScope::new(in_scope, selection);
+    tune_output_indexed(in_scope, outcome, score_before, score_after, &index, &scope)
+}
+
+fn tune_output_indexed(
+    in_scope: &[Recommendation],
+    outcome: &tuner::ApplyOutcome,
+    score_before: usize,
+    score_after: usize,
+    index: &SelectionIndex<'_>,
+    scope: &NormalizedScope,
+) -> serde_json::Value {
     let failed: Vec<serde_json::Value> = outcome
         .failed
         .iter()
@@ -785,7 +958,7 @@ fn tune_output<'a>(
         "written": written,
         "score_before": score_before,
         "score_after": score_after,
-        "would_skip": would_skip_json(in_scope, selection),
+        "would_skip": would_skip_json_indexed(in_scope, index, scope),
         // The boot replay's verdict must be readable: `tune` applies through
         // the quiet path, so the warning `apply_locked` prints for a failed
         // `systemctl enable` never reaches this command's output, and a run
@@ -798,7 +971,7 @@ fn tune_output<'a>(
     if !outcome.cleared.is_empty() {
         body["cleared"] = json!(outcome.cleared);
     }
-    if let Some((key, unmatched)) = selection.unmatched_report(in_scope) {
+    if let Some((key, unmatched)) = index.unmatched_report(scope) {
         body[key] = unmatched;
     }
     body
@@ -864,14 +1037,19 @@ fn cmd_tune(
     // entries themselves through the same skip_reason, and the operator's
     // selection (`--exclude` / `--only`) enters that classification here,
     // after the category/conservative filters.
+    let index = SelectionIndex::new(selection);
+    let scope = NormalizedScope::new(&recs, selection);
     let applicable: Vec<Recommendation> = recs
         .iter()
-        .filter(|r| skip_reason(r, selection).is_none())
-        .cloned()
+        .enumerate()
+        .filter(|(i, r)| skip_reason_indexed(r, &index, scope.norm_at(*i)).is_none())
+        .map(|(_, r)| r.clone())
         .collect();
-    if let Some((output, code)) = tune_short_circuit(&recs, applicable.len(), selection) {
+    if let Some((output, code)) =
+        tune_short_circuit_indexed(&recs, applicable.len(), &index, &scope)
+    {
         let output = if dry_run {
-            dry_run_preview(output, &recs, selection)
+            dry_run_preview_indexed(output, &recs, &index, &scope)
         } else {
             output
         };
@@ -880,7 +1058,7 @@ fn cmd_tune(
     }
 
     if dry_run {
-        let output = dry_run_output(&recs, &applicable, selection);
+        let output = dry_run_output_indexed(&recs, &applicable, &index, &scope);
         print_json(&output)?;
         return Ok(0);
     }
@@ -889,7 +1067,7 @@ fn cmd_tune(
     let (_, eval_after) = gather()?;
     let score_after = eval_after.score();
 
-    let output = tune_output(&recs, &outcome, score_before, score_after, selection);
+    let output = tune_output_indexed(&recs, &outcome, score_before, score_after, &index, &scope);
     print_json(&output)?;
     // Mirror `check`'s exit convention (1 = attention needed): a tune that
     // failed some or all writes must not report success — the old code exited
@@ -3623,6 +3801,103 @@ mod tests {
             unmatched,
             Some(("unmatched_exclude", json!(["vm.swappiness"])))
         );
+    }
+
+    #[test]
+    fn indexed_selection_preserves_order_spelling_duplicates_case_and_precedence() {
+        let in_scope = vec![
+            rec("block/Disk.0/scheduler", false),
+            rec("net.ipv4.conf.Br0.100.forwarding", true),
+            rec("vm.nr_hugepages", true),
+            rec("vm.swappiness", false),
+        ];
+        let mut only = vec![
+            "net.ipv4.conf.br0.100.forwarding".to_string(),
+            "block.Disk.0.scheduler".to_string(),
+            "net/ipv4/conf/Br0.100/FORWARDING".to_string(),
+            "no_such.param".to_string(),
+            "no_such.param".to_string(),
+        ];
+        for i in 0..1000 {
+            only.push(format!("net.ipv4.conf.port{i}.forwarding"));
+        }
+
+        let (kept, unmatched) = apply_check_selection(in_scope.clone(), Selection::Only(&only));
+        assert_eq!(
+            kept.iter().map(|r| r.param.as_str()).collect::<Vec<_>>(),
+            vec!["net.ipv4.conf.Br0.100.forwarding"],
+            "interface case and literal sysfs path must stay distinct"
+        );
+        let expected_unmatched: Vec<serde_json::Value> =
+            std::iter::once("net.ipv4.conf.br0.100.forwarding")
+                .chain(std::iter::once("block.Disk.0.scheduler"))
+                .chain(std::iter::once("no_such.param"))
+                .chain(std::iter::once("no_such.param"))
+                .map(|s| json!(s))
+                .chain((0..1000).map(|i| json!(format!("net.ipv4.conf.port{i}.forwarding"))))
+                .collect();
+        assert_eq!(
+            unmatched,
+            Some(("unmatched_only", json!(expected_unmatched))),
+            "unmatched flags must preserve original spelling, order, and multiplicity"
+        );
+
+        let index = SelectionIndex::new(Selection::Only(&only));
+        let scope = NormalizedScope::new(&in_scope, Selection::Only(&only));
+        let applicable: Vec<Recommendation> = in_scope
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| skip_reason_indexed(r, &index, scope.norm_at(*i)).is_none())
+            .map(|(_, r)| r.clone())
+            .collect();
+        assert_eq!(applicable.len(), 1);
+        let dry = dry_run_output_indexed(&in_scope, &applicable, &index, &scope);
+        assert_eq!(
+            dry["would_skip"],
+            json!([
+                { "param": "block/Disk.0/scheduler", "reason": NOT_SELECTED },
+                { "param": "vm.nr_hugepages", "reason": NOT_SELECTED },
+                { "param": "vm.swappiness", "reason": NOT_SELECTED },
+            ]),
+            "selection reason must outrank unwritable and runtime_dangerous"
+        );
+        assert_eq!(dry["unmatched_only"], json!(expected_unmatched));
+
+        let (blocked, code) =
+            tune_short_circuit_indexed(&in_scope, 0, &index, &scope).expect("blocked");
+        assert_eq!(code, 1);
+        assert_eq!(blocked["blocked_not_selected"], json!(3));
+        assert_eq!(blocked["blocked_unwritable"], json!(0));
+        assert_eq!(blocked["blocked_runtime_dangerous"], json!(0));
+        assert_eq!(blocked["unmatched_only"], json!(expected_unmatched));
+        let preview = dry_run_preview_indexed(blocked, &in_scope, &index, &scope);
+        assert_eq!(preview["blocked"], json!(3));
+        assert_eq!(preview["unmatched_only"], json!(expected_unmatched));
+
+        let exclude = vec![
+            "vm/swappiness".to_string(),
+            "missing.One".to_string(),
+            "missing.One".to_string(),
+        ];
+        let exc_index = SelectionIndex::new(Selection::Except(&exclude));
+        let exc_scope = NormalizedScope::new(&in_scope, Selection::Except(&exclude));
+        let outcome = tuner::ApplyOutcome {
+            written: vec![],
+            failed: vec![],
+            clamped: vec![],
+            boot_unit_enabled: true,
+            cleared: Vec::new(),
+        };
+        let tuned = tune_output_indexed(&in_scope, &outcome, 50, 60, &exc_index, &exc_scope);
+        assert_eq!(
+            tuned["unmatched_exclude"],
+            json!(["missing.One", "missing.One"])
+        );
+        assert!(tuned["would_skip"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == &json!({ "param": "vm.swappiness", "reason": EXCLUDED })));
     }
 
     struct CurrentFile(PathBuf);
